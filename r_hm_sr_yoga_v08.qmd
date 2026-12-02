@@ -1,0 +1,1583 @@
+---
+title: "Yoga study | Statistical revision v08"
+author: "Alp Temiz"
+format: gfm
+editor: source
+execute:
+  echo: false
+  warning: false
+  message: false
+  error: false
+  cache: false
+---
+
+## STEP 0. Scope and setup
+
+Statistical revision only (CTIM-D-26-01605): Reviewer 2 comments 1, 2, 8–13, 17, 19, 22 and Reviewer 4 statistical/figure comments. This is a diagnostic working report, not a finalized analysis plan. No retrospective power calculation, causal interpretation, new endpoint selection, or clinical manuscript revision is undertaken. The outcome list is based on the submitted Table 3. All analyses are exploratory pending confirmation of the registered primary endpoint and time point.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(knitr)
+library(writexl)
+
+set.seed(20261201)
+options(dplyr.summarise.inform = FALSE)
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      error = FALSE, results = "asis", fig.width = 9, fig.height = 5, dpi = 180)
+
+# Original paths from r_yoga.qmd. Change only this directory if needed.
+data_dir <- "V:/GROUPS/ALP/005 active/HM/yoga/xls"
+files <- c(main = "yoga 20240315 1721.xlsx",
+           fu3 = "Follow_up_3_Tabelle_20250114.xlsx",
+           basmi = "BASMI_02092024_1517.xlsx")
+paths <- setNames(file.path(data_dir, files), names(files))
+if (!all(file.exists(paths))) {
+  stop("Missing input file(s): ", paste(paths[!file.exists(paths)], collapse = "; "))
+}
+
+# TRUE exports diagnostic and Figure 2 plots locally.
+make_plots <- TRUE
+# Optional local file containing coded participant IDs: do not upload with the report.
+export_local_basmi_review <- FALSE
+# Excel tables are exported without participant identifiers.
+export_excel <- TRUE
+# Generate the publication-ready supplementary Word document from fitted results.
+export_supplementary_docx <- TRUE
+out_dir <- "r_hm_sr_yoga_v08_outputs"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+visit_levels <- c("baseline", "followup1", "followup2", "followup3")
+comparative_visits <- visit_levels[1:3]
+group_levels <- c("intervention", "control")
+outcome_labels <- c(
+  vrs_generally = "Overall pain (VRS)",
+  vrs_back_pain = "Back pain (VRS)",
+  pain_detect = "PainDETECT",
+  basmi = "BASMI",
+  basfi = "BASFI",
+  bsa_sport = "BSA-Sport",
+  patient_assessment_well_bein = "Patient-assessed well-being",
+  sf_36_physical = "SF-36 physical",
+  sf_36_psychological = "SF-36 psychological",
+  psqi = "PSQI",
+  patient_assessment_disease_activity = "Patient-assessed disease activity",
+  basdai = "BASDAI"
+)
+outcomes <- names(outcome_labels)
+
+# Presentation only: keep full-precision numeric p-values for all calculations.
+pretty_p <- function(x) {
+  ifelse(is.na(x), "NA",
+         ifelse(x < 0.001, "<0.001",
+                ifelse(x > 0.999, ">0.999", sprintf("%.3f", x))))
+}
+format_p_columns <- function(x) {
+  out <- as.data.frame(x)
+  p_cols <- names(out)[grepl(
+    "^(p\\.value|p_holm|p_welch|p_fisher)(_|$)|^(p|Holm_p|Interaction_p|Interaction_Holm_p)$",
+    names(out)
+  )]
+  for (nm in p_cols) {
+    if (is.numeric(out[[nm]])) out[[nm]] <- pretty_p(out[[nm]])
+  }
+  out
+}
+stopifnot(identical(pretty_p(c(0, 0.0009, 0.001, 0.05, 0.999, 0.9991, 1, NA_real_)),
+                    c("<0.001", "<0.001", "0.001", "0.050", "0.999", ">0.999", ">0.999", "NA")))
+show <- function(x, digits = 3) {
+  if (is.null(x) || !nrow(x)) {
+    cat("No rows.\n\n")
+  } else {
+    cat(as.character(knitr::kable(format_p_columns(x), format = "pipe", digits = digits)), sep = "\n")
+    cat("\n\n")
+  }
+  invisible(x)
+}
+clean_chr <- function(x) {
+  y <- trimws(as.character(x))
+  y[y %in% c("", "NA", "N/A")] <- NA_character_
+  y
+}
+normalize <- function(x) tolower(clean_chr(x))
+num <- function(x) {
+  y <- clean_chr(x)
+  y <- gsub(",", ".", y, fixed = TRUE)
+  z <- suppressWarnings(as.numeric(y))
+  z[!is.finite(z)] <- NA_real_
+  z
+}
+unique_or_na <- function(x) {
+  y <- unique(x[!is.na(x)])
+  if (length(y) == 1L) y[1] else x[NA_integer_][1]
+}
+ndist <- function(x) n_distinct(x, na.rm = TRUE)
+mean_safe <- function(x) if (any(is.finite(x))) mean(x, na.rm = TRUE) else NA_real_
+sd_safe <- function(x) if (sum(is.finite(x)) > 1) sd(x, na.rm = TRUE) else NA_real_
+median_safe <- function(x) if (any(is.finite(x))) median(x, na.rm = TRUE) else NA_real_
+q_safe <- function(x, p) if (any(is.finite(x))) unname(quantile(x, p, na.rm = TRUE)) else NA_real_
+fmt <- function(x, digits = 2) ifelse(is.na(x), "NA", formatC(x, digits = digits, format = "f"))
+label_outcome <- function(x) unname(outcome_labels[x])
+
+# Keep original raw values until all conflicts have been inspected.
+read_raw <- function(path) read_xlsx(path, col_types = "text") %>% clean_names()
+main_raw <- read_raw(paths[["main"]]) %>% mutate(source = "main")
+fu3_raw <- read_raw(paths[["fu3"]]) %>% mutate(source = "fu3")
+basmi_raw <- read_raw(paths[["basmi"]])
+raw <- bind_rows(main_raw, fu3_raw)
+required <- c("coya_id", "visit", "intervention_control")
+if (!all(required %in% names(raw))) stop("Missing required columns: ", paste(setdiff(required, names(raw)), collapse = ", "))
+if (!"coya_id" %in% names(basmi_raw)) stop("BASMI file lacks coya_id")
+
+numeric_fields <- unique(c(outcomes, "age_years", "bmi", "duration_of_illness", "crp_mg_l"))
+char_fields <- c("sex", "disease", "medication", "physical_activity_yes_no",
+                 "physical_activity_low_moderate_high")
+missing_columns <- setdiff(c(numeric_fields, char_fields), names(raw))
+for (v in missing_columns) raw[[v]] <- NA_character_
+```
+
+## STEP 1. Data audit and analytic population
+
+### 1.1 Input files and coding
+
+The three original workbooks are read without changing them. All report tables omit participant identifiers. IDs are normalized to lower case and trimmed. No outcomes are imputed. An explicitly recorded group is used; group membership is not inferred from the ID prefix. Missing group values may be recovered from another visit only if the participant has exactly one valid recorded group.
+
+```{r}
+#| label: input-audit
+show(tibble(source = names(files), file = unname(files),
+            rows = c(nrow(main_raw), nrow(fu3_raw), nrow(basmi_raw)),
+            columns = c(ncol(main_raw)-1L, ncol(fu3_raw)-1L, ncol(basmi_raw))))
+show(tibble(absent_from_main_and_fu3 = missing_columns))
+
+coding_audit <- raw %>%
+  select(source, visit, intervention_control, all_of(char_fields)) %>%
+  pivot_longer(-source, names_to = "field", values_to = "raw_value") %>%
+  count(source, field, raw_value, name = "n_rows")
+show(coding_audit)
+
+numeric_parse_audit <- map_dfr(numeric_fields, function(v) {
+  x <- raw[[v]]
+  tibble(variable = v, nonmissing_raw = sum(!is.na(clean_chr(x))),
+         nonnumeric = sum(!is.na(clean_chr(x)) & is.na(num(x))))
+})
+show(numeric_parse_audit)
+
+raw <- raw %>% mutate(
+  coya_id = normalize(coya_id),
+  visit_raw = normalize(visit),
+  visit = case_when(
+    visit_raw %in% c("1", "baseline", "bl") ~ "baseline",
+    visit_raw %in% c("2", "followup1", "follow-up1", "fu1") ~ "followup1",
+    visit_raw %in% c("3", "followup2", "follow-up2", "fu2") ~ "followup2",
+    visit_raw %in% c("4", "followup3", "follow-up3", "fu3") ~ "followup3",
+    TRUE ~ NA_character_),
+  group_raw = normalize(intervention_control),
+  group = if_else(group_raw %in% group_levels, group_raw, NA_character_),
+  across(all_of(numeric_fields), num),
+  across(all_of(char_fields), normalize)
+)
+
+invalid_rows <- raw %>% summarise(
+  missing_id = sum(is.na(coya_id)), invalid_visit = sum(is.na(visit)),
+  unrecognized_group = sum(!is.na(group_raw) & is.na(group)),
+  control_fu3_rows = sum(group == "control" & visit == "followup3", na.rm = TRUE))
+show(invalid_rows)
+
+assignment <- raw %>% filter(!is.na(coya_id)) %>% group_by(coya_id) %>%
+  summarise(n_groups = ndist(group), assigned_group = unique_or_na(group), .groups = "drop")
+show(assignment %>% count(n_groups, name = "n_participants"))
+
+valid <- raw %>% filter(!is.na(coya_id), !is.na(visit)) %>%
+  select(-group) %>% left_join(assignment, by = "coya_id") %>%
+  filter(n_groups == 1L) %>% rename(group = assigned_group)
+
+# One record per ID/visit: identical or complementary values can be collapsed.
+# Distinct nonmissing values for the same variable become NA and are flagged.
+# A provisional result must not be used for publication before resolving conflicts.
+fields <- c(numeric_fields, char_fields)
+conflicts <- valid %>% group_by(coya_id, group, visit) %>%
+  summarise(n_rows = n(), across(all_of(fields), ndist), .groups = "drop")
+show(conflicts %>% count(group, visit, n_rows, name = "n_participants"))
+conflict_counts <- conflicts %>%
+  select(group, visit, all_of(fields)) %>%
+  pivot_longer(all_of(fields), names_to = "variable", values_to = "distinct_values") %>%
+  filter(distinct_values > 1) %>% count(group, visit, variable, name = "n_conflicting_cells")
+show(conflict_counts)
+
+visits <- valid %>% group_by(coya_id, group, visit) %>%
+  summarise(across(all_of(fields), unique_or_na), .groups = "drop")
+stopifnot(!anyDuplicated(visits[c("coya_id", "visit")]))
+```
+
+### 1.2 BASMI workbook reconciliation
+
+The two BASMI-workbook exclusions in the original code (vivira_as_036 and vivira_as_062) are retained for this workbook only. Their clinical rationale must be confirmed by the study team. No main-workbook participants are excluded on this basis. BASMI component columns are not substituted for the BASMI total. A total in the separate file is reconciled only if an exact `basmi_baseline`, `basmi_followup1`, `basmi_followup2` or `basmi_followup3` column exists. Conflicting totals are not overwritten.
+
+```{r}
+#| label: basmi-audit
+basmi_clean <- basmi_raw %>% mutate(coya_id = normalize(coya_id)) %>%
+  filter(!is.na(coya_id), !coya_id %in% c("vivira_as_036", "vivira_as_062")) %>%
+  rename_with(~ sub("_1$", "1", .x)) %>% rename_with(~ sub("_2$", "2", .x))
+show(tibble(
+  basmi_workbook_ids = ndist(basmi_clean$coya_id),
+  duplicated_id_rows = sum(duplicated(basmi_clean$coya_id)),
+  ids_not_in_main_or_fu3 = length(setdiff(basmi_clean$coya_id, raw$coya_id)),
+  excluded_workbook_rows = sum(normalize(basmi_raw$coya_id) %in% c("vivira_as_036", "vivira_as_062"))
+))
+show(tibble(basmi_workbook_columns = names(basmi_clean)))
+
+basmi_cols <- intersect(paste0("basmi_", visit_levels), names(basmi_clean))
+basmi_merge_audit <- tibble(note = "No separately named BASMI total columns; main/FU3 BASMI totals retained.")
+if (length(basmi_cols)) {
+  extra_basmi <- basmi_clean %>% select(coya_id, all_of(basmi_cols)) %>%
+    pivot_longer(-coya_id, names_to = "visit", names_prefix = "basmi_", values_to = "basmi_extra") %>%
+    mutate(basmi_extra = num(basmi_extra)) %>%
+    group_by(coya_id, visit) %>%
+    summarise(extra_conflict = ndist(basmi_extra) > 1L,
+              basmi_extra = unique_or_na(basmi_extra), .groups = "drop")
+  extra_only <- anti_join(extra_basmi %>% filter(!is.na(basmi_extra)), visits, by = c("coya_id", "visit"))
+  visits <- visits %>% left_join(extra_basmi, by = c("coya_id", "visit")) %>%
+    mutate(disagree = !is.na(basmi) & !is.na(basmi_extra) & abs(basmi - basmi_extra) > 1e-8)
+  basmi_merge_audit <- visits %>% group_by(group, visit) %>%
+    summarise(main_nonmissing = sum(!is.na(basmi)), extra_nonmissing = sum(!is.na(basmi_extra)),
+              disagree = sum(disagree), extra_conflict = sum(extra_conflict %in% TRUE),
+              extra_only_on_existing_visit = sum(is.na(basmi) & !is.na(basmi_extra)), .groups = "drop")
+  show(tibble(extra_only_without_main_visit = nrow(extra_only)))
+  # Audit only: do not fill from the separate workbook until source is confirmed.
+  visits <- visits %>% select(-basmi_extra, -extra_conflict, -disagree)
+}
+show(basmi_merge_audit)
+```
+
+### 1.3 Cohort and visit counts (R2.1, R2.17)
+
+Provisional analytic cohort: participants with a recorded baseline row and an unambiguous recorded group. Participants with missing baseline outcomes or covariates are not removed globally. Outcome-specific and adjusted-model denominators are reported separately. A visit row is not proof of actual attendance. Recruitment, consent, withdrawals and reasons for missingness cannot be reconstructed reliably from outcome files alone.
+
+```{r}
+#| label: population
+baseline_ids <- visits %>% filter(visit == "baseline") %>% select(coya_id, group)
+show(assignment %>% count(assigned_group, name = "unique_ids_all_sources"))
+show(visits %>% distinct(coya_id, group) %>% anti_join(baseline_ids, by = c("coya_id", "group")) %>% count(group, name = "ids_without_baseline_row"))
+show(visits %>% count(group, visit, name = "n_unique_visit_rows_all"))
+cohort <- visits %>% semi_join(baseline_ids, by = c("coya_id", "group")) %>%
+  mutate(group = factor(group, levels = group_levels), visit = factor(visit, levels = visit_levels))
+
+cohort_n <- cohort %>% filter(visit == "baseline") %>% count(group, name = "baseline_n")
+visit_n <- cohort %>% count(group, visit, name = "n_visit_rows") %>%
+  complete(group, visit, fill = list(n_visit_rows = 0L)) %>%
+  left_join(cohort_n, by = "group") %>%
+  mutate(expected = !(group == "control" & visit == "followup3"),
+         absent = if_else(expected, baseline_n - n_visit_rows, NA_integer_))
+show(visit_n)
+
+# Explicit coding: No/Yes and Low/Moderate/High; unexpected values remain missing.
+cohort <- cohort %>% mutate(
+  pa_yes = case_when(physical_activity_yes_no %in% c("yes", "1", "true", "ja") ~ "yes",
+                     physical_activity_yes_no %in% c("no", "0", "false", "nein") ~ "no"),
+  pa_level = case_when(physical_activity_low_moderate_high %in% c("low", "1") ~ "low",
+                       physical_activity_low_moderate_high %in% c("moderate", "2") ~ "moderate",
+                       physical_activity_low_moderate_high %in% c("high", "3") ~ "high"),
+  pa_inconsistent = pa_yes == "no" & !is.na(pa_level),
+  pa_category = case_when(pa_inconsistent %in% TRUE ~ NA_character_,
+                         pa_yes == "no" ~ "No", pa_yes == "yes" & pa_level == "low" ~ "Low",
+                         pa_yes == "yes" & pa_level == "moderate" ~ "Moderate",
+                         pa_yes == "yes" & pa_level == "high" ~ "High"))
+show(cohort %>% count(group, visit, pa_yes, pa_level, pa_inconsistent, name = "n"))
+
+baseline <- cohort %>% filter(visit == "baseline")
+long <- cohort %>% select(coya_id, group, visit, all_of(outcomes)) %>%
+  pivot_longer(all_of(outcomes), names_to = "outcome", values_to = "value")
+observed <- long %>% filter(!is.na(value))
+counts <- observed %>% count(outcome, group, visit, name = "n_observed") %>%
+  complete(outcome = outcomes, group, visit, fill = list(n_observed = 0L)) %>%
+  left_join(cohort_n, by = "group") %>%
+  mutate(expected = !(group == "control" & visit == "followup3"),
+         n_missing = if_else(expected, baseline_n - n_observed, NA_integer_),
+         pct_observed = if_else(expected, 100*n_observed/baseline_n, NA_real_))
+show(counts %>% select(outcome, group, visit, n_observed) %>%
+       pivot_wider(names_from = visit, values_from = n_observed))
+show(counts %>% filter(!expected, n_observed > 0))
+```
+
+### 1.4 V02 targeted data verification
+
+No exclusions or imputations are introduced in v02. The following tables investigate the discrepancies observed in v01. The disease code is not an eligibility criterion unless the clinical team confirms this. A visit with at least one clinical observation is an observable-data proxy, not documented attendance.
+
+```{r}
+#| label: targeted-audit
+# A broad panel excluding SF-36 and BSA-Sport avoids relying on these
+# two instruments alone to identify observed visits.
+core_visit_panel <- c("basmi", "basfi", "basdai", "vrs_generally",
+                      "vrs_back_pain", "pain_detect", "psqi",
+                      "patient_assessment_well_bein",
+                      "patient_assessment_disease_activity")
+visit_flags <- cohort %>%
+  mutate(n_core = rowSums(!is.na(pick(all_of(core_visit_panel)))),
+         n_all = rowSums(!is.na(pick(all_of(outcomes)))),
+         sf36_present = !is.na(sf_36_physical) | !is.na(sf_36_psychological),
+         sf36_only = sf36_present & n_core == 0L,
+         has_core = n_core > 0L, has_any = n_all > 0L)
+visit_evidence <- visit_flags %>% group_by(group, visit) %>%
+  summarise(n_rows = n(), n_core_observed = sum(has_core),
+            n_any_observed = sum(has_any), n_no_outcome = sum(!has_any),
+            n_sf36_without_core = sum(sf36_only), .groups = "drop")
+show(visit_evidence)
+
+# Disease distribution by group and clinical-observation status.
+disease_bl <- baseline %>% select(coya_id, disease_bl = disease)
+disease_evidence <- visit_flags %>% left_join(disease_bl, by = "coya_id") %>%
+  group_by(group, visit, disease_bl) %>%
+  summarise(n_rows = n(), n_core_observed = sum(has_core),
+            n_any_observed = sum(has_any), .groups = "drop")
+show(disease_evidence)
+
+# Reconcile different baseline denominator definitions without choosing
+# complete BMI cases as the overall study population.
+baseline_denominators <- visit_flags %>% filter(visit == "baseline") %>%
+  group_by(group) %>%
+  summarise(n_registered = n(), n_any_outcome = sum(has_any),
+            n_core_outcome = sum(has_core), n_basmi = sum(!is.na(basmi)),
+            n_basdai = sum(!is.na(basdai)), n_bmi = sum(!is.na(bmi)),
+            n_pa = sum(!is.na(pa_category)), .groups = "drop")
+show(baseline_denominators)
+baseline_bmi_subset <- baseline %>% filter(!is.na(bmi)) %>%
+  group_by(group) %>%
+  summarise(n = n(), n_age = sum(!is.na(age_years)),
+            mean_age = mean_safe(age_years), sd_age = sd_safe(age_years),
+            n_female = sum(sex == "female", na.rm = TRUE),
+            n_sex = sum(!is.na(sex)), .groups = "drop")
+show(baseline_bmi_subset)
+
+# SF-36: check whether measurements at FU2 exactly match a prior visit.
+# Exact equality is a data-quality signal only, not proof of carry-forward.
+sf36_pair_audit <- map_dfr(c("baseline", "followup1"), function(previous) {
+  prev <- visit_flags %>% filter(visit == previous) %>%
+    select(coya_id, pcs_previous = sf_36_physical,
+           mcs_previous = sf_36_psychological)
+  visit_flags %>% filter(visit == "followup2") %>%
+    left_join(prev, by = "coya_id") %>%
+    mutate(both_pairs = !is.na(sf_36_physical) & !is.na(sf_36_psychological) &
+             !is.na(pcs_previous) & !is.na(mcs_previous),
+           both_equal = both_pairs &
+             abs(sf_36_physical - pcs_previous) < 1e-8 &
+             abs(sf_36_psychological - mcs_previous) < 1e-8) %>%
+    group_by(group, has_core) %>%
+    summarise(n_fu2_rows = n(), n_paired = sum(both_pairs),
+              n_exact_pair_match = sum(both_equal, na.rm = TRUE),
+              .groups = "drop") %>% mutate(previous_visit = previous, .before = 1)
+})
+show(sf36_pair_audit)
+
+# BSA-Sport: distinguish absent sport scores from reported no physical
+# activity. Do not recode missing scores to zero without scoring confirmation.
+bsa_pa_audit <- cohort %>%
+  mutate(pa_category = replace_na(pa_category, "Missing")) %>%
+  group_by(group, visit, pa_category) %>%
+  summarise(n = n(), n_bsa_observed = sum(!is.na(bsa_sport)),
+            n_bsa_missing = sum(is.na(bsa_sport)),
+            n_bsa_zero = sum(bsa_sport == 0, na.rm = TRUE),
+            median_bsa = median_safe(bsa_sport), .groups = "drop")
+show(bsa_pa_audit)
+
+# BASMI source audit: arithmetic mean of the five component point columns.
+# This is a reconciliation check, not a validated rescore. Do not fill or
+# replace the recorded total, including the two original workbook exclusions.
+component_stems <- c("ws_seitneigung_punkte", "tragus_wand_abstand_punkte",
+                     "mod_schober_punkte", "max_intermalleolarabstand_punkte",
+                     "hws_drehung_punkte")
+basmi_component_audit <- map_dfr(comparative_visits, function(v) {
+  cols <- paste0(component_stems, "_", v)
+  if (!all(cols %in% names(basmi_clean))) {
+    return(tibble(visit = v, note = "Component columns absent"))
+  }
+  z <- basmi_clean %>% select(coya_id, all_of(cols)) %>%
+    mutate(across(all_of(cols), num),
+           n_components = rowSums(!is.na(pick(all_of(cols)))),
+           component_mean = if_else(n_components == 5L,
+                                      rowMeans(pick(all_of(cols)), na.rm = TRUE),
+                                      NA_real_))
+  cohort %>% filter(visit == v) %>%
+    select(coya_id, group, basmi) %>% left_join(
+      z %>% select(coya_id, n_components, component_mean), by = "coya_id") %>%
+    group_by(group) %>%
+    summarise(n_main_total = sum(!is.na(basmi)),
+              n_complete_components = sum(n_components == 5L, na.rm = TRUE),
+              n_both = sum(!is.na(basmi) & !is.na(component_mean)),
+              n_disagree_gt_0_05 = sum(abs(basmi - component_mean) > .05 + 1e-8, na.rm = TRUE),
+              n_components_only = sum(is.na(basmi) & !is.na(component_mean)),
+              n_total_only = sum(!is.na(basmi) & is.na(component_mean)),
+              .groups = "drop") %>% mutate(visit = v, .before = 1)
+})
+show(basmi_component_audit)
+```
+
+### 1.5 BASMI source verification (local review only)
+
+The recorded BASMI totals remain unchanged. The arithmetic mean of the five available component point scores is a candidate reconciliation value, not a validated correction. Disagreement is defined as an absolute difference greater than 0.05. The scoring version, source dates and the two workbook-specific exclusions require clinical confirmation. Only aggregated results are included in this report and in the main Excel export. The optional local CSV contains coded participant IDs and must not be uploaded with the GFM report.
+
+```{r}
+#| label: basmi-source-review
+basmi_detail <- map_dfr(comparative_visits, function(v) {
+  cols <- paste0(component_stems, "_", v)
+  if (!all(cols %in% names(basmi_clean))) return(tibble())
+  z <- basmi_clean %>% select(coya_id, all_of(cols)) %>%
+    mutate(across(all_of(cols), num))
+  names(z)[match(cols, names(z))] <- component_stems
+  z <- z %>% mutate(n_components = rowSums(!is.na(pick(all_of(component_stems)))),
+                    component_mean = if_else(n_components == 5L,
+                      rowMeans(pick(all_of(component_stems)), na.rm = TRUE), NA_real_))
+  cohort %>% filter(visit == v) %>% select(coya_id, group, visit, basmi) %>%
+    left_join(z, by = "coya_id") %>%
+    mutate(difference = basmi - component_mean) %>%
+    filter(!is.na(difference), abs(difference) > .05 + 1e-8)
+})
+basmi_disagreement_summary <- if (nrow(basmi_detail)) {
+  basmi_detail %>% group_by(group, visit) %>%
+    summarise(n_disagree = n(), n_patients = n_distinct(coya_id),
+              min_difference = min(difference), max_difference = max(difference),
+              median_abs_difference = median(abs(difference)),
+              max_abs_difference = max(abs(difference)), .groups = "drop")
+} else tibble(note = "No disagreements identified with complete components.")
+show(basmi_disagreement_summary)
+if (export_local_basmi_review && nrow(basmi_detail)) {
+  readr::write_csv(basmi_detail, file.path(out_dir, "LOCAL_ONLY_basmi_source_review.csv"))
+}
+```
+
+## STEP 2. Baseline characteristics (R2.2, R2.19, R4)
+
+Baseline records only, one observation per participant. Continuous variables: mean, SD, median, IQR, and available N. Signed SMD = intervention minus control divided by pooled (unweighted average) SD. For binary sex, SMD uses the difference in female proportions divided by the square root of the average Bernoulli variance. SMD is descriptive, not a test for selecting confounders. Exploratory Welch t-tests and Fisher exact tests are provided for transparency, not used for model selection. No unrecorded clinical variables are manufactured.
+
+```{r}
+#| label: baseline-table
+smd <- function(x, y) {
+  den <- sqrt((var(x, na.rm = TRUE) + var(y, na.rm = TRUE))/2)
+  if (is.finite(den) && den > 0) (mean_safe(x)-mean_safe(y))/den else NA_real_
+}
+safe_p <- function(expr) tryCatch(as.numeric(expr), error = function(e) NA_real_)
+base_vars <- unique(c("age_years", "bmi", "duration_of_illness", "crp_mg_l", outcomes))
+base_cont <- map_dfr(base_vars, function(v) {
+  x <- baseline[[v]][baseline$group == "intervention"]
+  y <- baseline[[v]][baseline$group == "control"]
+  tibble(variable = v,
+    n_ig = sum(!is.na(x)), mean_ig = mean_safe(x), sd_ig = sd_safe(x),
+    median_ig = median_safe(x), q1_ig = q_safe(x,.25), q3_ig = q_safe(x,.75),
+    n_cg = sum(!is.na(y)), mean_cg = mean_safe(y), sd_cg = sd_safe(y),
+    median_cg = median_safe(y), q1_cg = q_safe(y,.25), q3_cg = q_safe(y,.75),
+    smd = smd(x,y), p_welch = safe_p(t.test(x,y)$p.value))
+})
+show(base_cont)
+
+baseline_cat <- function(v, levels_expected = NULL) {
+  x <- baseline %>% transmute(group, category = as.character(.data[[v]]))
+  if (!is.null(levels_expected)) x <- x %>% mutate(category = if_else(category %in% levels_expected, category, NA_character_))
+  n_valid <- x %>% group_by(group) %>% summarise(n_available = sum(!is.na(category)), .groups = "drop")
+  lev <- if (is.null(levels_expected)) sort(unique(na.omit(x$category))) else levels_expected
+  tab <- x %>% filter(!is.na(category)) %>% count(group, category, name = "n") %>%
+    complete(group = factor(group_levels, levels = group_levels), category = lev, fill = list(n = 0L)) %>%
+    left_join(n_valid, by = "group") %>% left_join(cohort_n, by = "group") %>%
+    mutate(variable = v, percent_available = if_else(n_available > 0, 100*n/n_available, NA_real_),
+           percent_all = 100*n/baseline_n, n_missing = baseline_n-n_available)
+  fisher <- safe_p(fisher.test(table(x$group, x$category))$p.value)
+  tab %>% mutate(p_fisher = fisher) %>% select(variable, everything())
+}
+base_cat <- bind_rows(baseline_cat("sex", c("female", "male")),
+                      baseline_cat("disease"), baseline_cat("medication"),
+                      baseline_cat("pa_category", c("No", "Low", "Moderate", "High")))
+show(base_cat)
+sex_prop <- baseline %>% filter(sex %in% c("female", "male")) %>% group_by(group) %>%
+  summarise(p_female = mean(sex == "female"), .groups = "drop")
+p1 <- sex_prop$p_female[sex_prop$group == "intervention"]
+p0 <- sex_prop$p_female[sex_prop$group == "control"]
+sex_smd <- if (length(p1)==1L && length(p0)==1L && (p1*(1-p1)+p0*(1-p0))>0) (p1-p0)/sqrt((p1*(1-p1)+p0*(1-p0))/2) else NA_real_
+show(tibble(variable = "female", smd = sex_smd))
+```
+
+## STEP 3. Observed outcomes and data quality (R2.11)
+
+The observed data are summarized without modeling. Range flags are diagnostic only. No outlier or bounded-scale observation is removed or truncated automatically. BSA-Sport is examined for skewness and zeros. Scale definitions and permissible values must be confirmed against the original scoring instructions.
+
+```{r}
+#| label: observed-data
+skew <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x)<3 || sd(x)==0) return(NA_real_)
+  mean((x-mean(x))^3)/(mean((x-mean(x))^2)^1.5)
+}
+observed_summary <- observed %>% group_by(outcome, group, visit) %>%
+  summarise(n = n(), mean = mean(value), sd = sd(value), median = median(value),
+            q1 = q_safe(value,.25), q3 = q_safe(value,.75), min = min(value), max = max(value),
+            zeros = sum(value == 0), skewness = skew(value), .groups = "drop")
+show(observed_summary)
+range_rules <- tribble(~outcome, ~min_allowed, ~max_allowed,
+  "basmi",0,10, "basfi",0,10, "basdai",0,10, "psqi",0,21,
+  "pain_detect",-1,38, "vrs_generally",0,10, "vrs_back_pain",0,10,
+  "patient_assessment_well_bein",0,10, "patient_assessment_disease_activity",0,10,
+  "bsa_sport",0,Inf)
+range_flags <- observed %>% inner_join(range_rules, by = "outcome") %>%
+  filter(value < min_allowed | value > max_allowed) %>% count(outcome, group, visit, name = "n_flagged")
+show(range_flags)
+```
+
+## STEP 4. Longitudinal models
+
+### 4.1 Analysis strategy
+
+- Legacy model: unadjusted random-intercept LMM using all available visits, including intervention-only FU3. Used solely to compare against the original submitted results. The absent control FU3 cell is non-estimable and is never interpreted. The original within-group Tukey families are reproduced explicitly. Degrees of freedom use the Satterthwaite approximation throughout this revision; the legacy output may differ if the original emmeans installation used Kenward-Roger.
+- Comparative unadjusted model: BL, FU1, FU2 only.
+- Comparative adjusted model: same visits, fixed group, visit and group-by-visit interaction, random participant intercept, and baseline age, sex, BMI. Covariates are fixed at baseline, not time-varying. Adjustment is provisional and not based on baseline p-values.
+- Trajectory-adjusted sensitivity (v03): adds visit-by-age, visit-by-sex and visit-by-BMI terms to the core model. Covariates remain baseline measurements. This allows differences in longitudinal change associated with baseline covariates rather than only common additive level shifts. The original adjusted core is retained for comparison.
+- Expanded sensitivity: adds baseline BASFI, PSQI and general pain, except when the covariate is the outcome itself. This checks sensitivity to the imbalances explicitly raised by Reviewer 2. Complete baseline covariates are required for adjusted models; no automatic stepwise selection.
+- Primary comparative contrast for this revision: (IG follow-up minus IG baseline) minus (CG follow-up minus CG baseline) at FU1 and FU2. A joint 2-df test of the two differences-in-change is also reported. This is not a prospectively specified primary endpoint.
+- Additional sensitivity: post-baseline ANCOVA-type LMM with baseline outcome, age, sex and BMI, and complete-visit sensitivity using the core adjusted model. FU3 is analyzed separately within IG and is noncomparative.
+
+All models report pointwise 95% CIs and raw p-values. For presentation, p-values below 0.001 are displayed as <0.001, p-values above 0.999 as >0.999, and other p-values to three decimal places. Calculations use unrounded numeric p-values. Holm adjustment is applied across the 12 Table 3 outcomes and both follow-up contrasts (24 intended tests), separately for each model specification; global interaction tests form a separate 12-test family. Within-group and cross-sectional contrasts are secondary, with separate Holm families. Non-estimable or failed tests remain missing, and planned family sizes are retained. Results are exploratory; adjustment cannot eliminate unmeasured confounding. Gaussian LMMs assume conditional residual behavior and an appropriate covariance structure, not normally distributed raw scores. Model diagnostics and a log1p BSA-Sport sensitivity are included below.
+
+```{r}
+#| label: model-functions
+baseline_cov <- baseline %>% transmute(coya_id,
+  age_bl = age_years, sex_bl = factor(if_else(sex %in% c("female","male"),sex,NA_character_), levels=c("male","female")),
+  bmi_bl = bmi, basfi_bl = basfi, psqi_bl = psqi, pain_bl = vrs_generally)
+model_data <- observed %>% left_join(baseline_cov, by = "coya_id")
+core_cov <- c("age_bl", "sex_bl", "bmi_bl")
+expanded_cov <- c(basfi = "basfi_bl", psqi = "psqi_bl", vrs_generally = "pain_bl")
+
+# Capture warnings and messages explicitly; failed/singular models are visible.
+fit_model <- function(d, formula, outcome, specification) {
+  warnings <- character()
+  errors <- NA_character_
+  fit <- tryCatch(withCallingHandlers(
+    lmerTest::lmer(formula, data = d, REML = TRUE, na.action = na.fail),
+    warning = function(w) { warnings <<- c(warnings, conditionMessage(w)); invokeRestart("muffleWarning") },
+    message = function(m) { warnings <<- c(warnings, conditionMessage(m)); invokeRestart("muffleMessage") }),
+    error = function(e) { errors <<- conditionMessage(e); NULL })
+  diag <- tibble(outcome = outcome, model = specification,
+    n_ids = ndist(d$coya_id), n_rows = nrow(d),
+    n_ig = ndist(d$coya_id[d$group == "intervention"]),
+    n_cg = ndist(d$coya_id[d$group == "control"]),
+    singular = NA, dropped_fixed = NA_integer_, residual_skew = NA_real_,
+    residual_sd = NA_real_, residual_fitted_abs_cor = NA_real_,
+    qq_cor = NA_real_, max_abs_std_residual = NA_real_,
+    warnings = paste(unique(warnings), collapse="; "), error = errors)
+  if (!is.null(fit)) {
+    rr <- residuals(fit); ff <- fitted(fit); sig <- sigma(fit)
+    cor_safe <- function(x,y) if (length(x)>2L && sd(x)>0 && sd(y)>0) cor(x,y) else NA_real_
+    diag <- diag %>% mutate(singular = isSingular(fit),
+      dropped_fixed = length(attr(getME(fit,"X"),"col.dropped")),
+      residual_skew = skew(rr), residual_sd = sig,
+      residual_fitted_abs_cor = cor_safe(abs(rr), ff),
+      qq_cor = cor_safe(sort(rr), qnorm(ppoints(length(rr)))),
+      max_abs_std_residual = if (is.finite(sig) && sig>0) max(abs(rr/sig)) else NA_real_)
+  }
+  list(fit=fit, diag=diag, data=d)
+}
+
+summ_contrast <- function(obj, outcome, model, family, tukey=FALSE) {
+  s <- as.data.frame(summary(obj, infer=c(TRUE,TRUE), adjust=if(tukey) "tukey" else "none"))
+  s %>% mutate(outcome=outcome, model=model, family=family, .before=1)
+}
+
+# Build explicit contrast weights from the actual reference grid, independent of row ordering.
+get_contrasts <- function(fit, outcome, model, include_fu3=FALSE, single_group=FALSE, post=FALSE) {
+  emm <- if (single_group) emmeans(fit, ~ visit, lmer.df="satterthwaite") else emmeans(fit, ~ visit * group, lmer.df="satterthwaite")
+  grid <- as.data.frame(emm)
+  if (single_group) grid$group <- "intervention"
+  vv <- as.character(grid$visit); gg <- as.character(grid$group)
+  w <- function(v,g) as.numeric(vv==v & gg==g)
+  get_w <- function(v,g) if (sum(w(v,g))==1L) w(v,g) else NULL
+  exists_cell <- function(v,g) !is.null(get_w(v,g)) && any(is.finite(grid$emmean[vv==v & gg==g]))
+  e <- grid %>% mutate(outcome=outcome, model=model, .before=1)
+  if (!single_group && include_fu3) e <- e %>% filter(!(visit=="followup3" & group=="control"))
+  contrasts <- list(); global <- tibble()
+  add <- function(ws, nm) {
+    if (length(ws)) contrasts[[nm]] <<- summ_contrast(contrast(emm, method=ws), outcome, model, nm)
+  }
+  if (!single_group) {
+    cross <- list()
+    for (v in comparative_visits) if (exists_cell(v,"intervention") && exists_cell(v,"control")) cross[[paste0("IG-CG: ",v)]] <- w(v,"intervention")-w(v,"control")
+    add(cross, if(post) "baseline_adjusted_followup_difference" else "cross_sectional")
+    if (!post) {
+      did <- list()
+      for (v in comparative_visits[-1]) {
+        if (all(c(exists_cell(v,"intervention"),exists_cell(v,"control"),exists_cell("baseline","intervention"),exists_cell("baseline","control")))) {
+          did[[paste0("IG change - CG change: ",v," vs baseline")]] <- w(v,"intervention")-w("baseline","intervention")-w(v,"control")+w("baseline","control")
+        }
+      }
+      add(did,"difference_in_change")
+      if(length(did)==2L) global <- as.data.frame(test(contrast(emm,method=did),joint=TRUE)) %>% mutate(outcome=outcome,model=model,.before=1)
+    }
+  }
+  if (!post) {
+    for(g in if(single_group) "intervention" else group_levels) {
+      vset <- if (include_fu3 && g=="intervention") visit_levels else comparative_visits
+      vset <- vset[vapply(vset, function(v) exists_cell(v,g), logical(1))]
+      ws <- list()
+      if(length(vset)>1L) for(pr in combn(vset,2,simplify=FALSE)) ws[[paste0(g,": ",pr[2]," - ",pr[1])]] <- w(pr[2],g)-w(pr[1],g)
+      add(ws, paste0("within_",g))
+      # For legacy reproducibility only, use genuine pairwise comparisons so Tukey
+      # is calculated over the observed visits of that group, not custom contrasts.
+      if (model=="legacy_all_visits" && length(vset)>1L) {
+        eg <- emmeans(fit, ~ visit, at=list(group=g,visit=vset), lmer.df="satterthwaite")
+        contrasts[[paste0("legacy_tukey_",g)]] <- summ_contrast(pairs(eg,reverse=TRUE),outcome,model,paste0("legacy_tukey_",g),tukey=TRUE)
+      }
+    }
+  }
+  list(emm=e, contrasts=bind_rows(contrasts), global=global)
+}
+
+run_one <- function(v, specification) {
+  d <- model_data %>% filter(outcome == v)
+  cov <- character(); post <- FALSE; single <- FALSE; fu3 <- FALSE
+  if(specification=="legacy_all_visits") {
+    fu3 <- TRUE
+    d <- d %>% filter(!(group=="control" & visit=="followup3"))
+  } else if(specification=="ig_fu3_only") {
+    fu3 <- TRUE; single <- TRUE
+    d <- d %>% filter(group=="intervention")
+  } else {
+    d <- d %>% filter(visit %in% comparative_visits)
+    if(specification %in% c("adjusted_core","adjusted_expanded","complete_visits","baseline_ancova","bsa_log1p","adjusted_trajectory")) cov <- core_cov
+    if(specification=="adjusted_expanded") cov <- c(cov, unname(expanded_cov[names(expanded_cov)!=v]))
+    if(specification=="baseline_ancova") {
+      post <- TRUE
+      bl <- d %>% filter(visit=="baseline") %>% select(coya_id, baseline_value=value)
+      d <- d %>% filter(visit!="baseline") %>% left_join(bl,by="coya_id")
+      cov <- c(cov,"baseline_value")
+    }
+    if(specification=="bsa_log1p") d <- d %>% filter(value>=0) %>% mutate(value=log1p(value))
+  }
+  if(length(cov)) d <- d %>% drop_na(all_of(cov))
+  if(specification=="complete_visits") d <- d %>% group_by(coya_id) %>% filter(ndist(visit)==3L) %>% ungroup()
+  d <- droplevels(d)
+  rhs <- if(single) "visit" else "visit * group"
+  if (specification == "adjusted_trajectory") {
+    rhs <- "visit * (group + age_bl + sex_bl + bmi_bl)"
+    form <- as.formula(paste("value ~", rhs, "+ (1 | coya_id)"))
+  } else {
+    form <- as.formula(paste("value ~",paste(c(rhs,cov,"(1 | coya_id)"),collapse=" + ")))
+  }
+  res <- fit_model(d,form,v,specification)
+  res$diag$covariates <- paste(cov,collapse=", ")
+  # Report every fit including failed contrasts.
+  res$emm <- tibble(); res$contrasts <- tibble(); res$global <- tibble()
+  if(!is.null(res$fit)) {
+    result <- tryCatch(get_contrasts(res$fit,v,specification,fu3,single,post),error=function(e) e)
+    if(inherits(result,"error")) res$diag$error <- paste("Contrast extraction:",conditionMessage(result)) else {
+      res$emm <- result$emm; res$contrasts <- result$contrasts; res$global <- result$global
+    }
+  }
+  res
+}
+```
+
+### 4.2 Fit models and inspect model-specific denominators
+
+```{r}
+#| label: fit-models
+specs <- c("legacy_all_visits","unadjusted_comparative","adjusted_core","adjusted_expanded",
+           "complete_visits","baseline_ancova","ig_fu3_only","adjusted_trajectory")
+model_index <- expand_grid(outcome=outcomes,model=specs) %>%
+  bind_rows(tibble(outcome="bsa_sport",model="bsa_log1p"))
+fits <- map2(model_index$outcome,model_index$model,run_one)
+model_diagnostics <- map_dfr(fits,"diag")
+emm_all <- map_dfr(fits,"emm")
+contrast_all <- map_dfr(fits,"contrasts")
+global_all <- map_dfr(fits,"global")
+model_counts <- map2_dfr(fits,seq_along(fits),function(r,i) {
+  r$data %>% count(group,visit,name="n_observed") %>%
+    mutate(outcome=model_index$outcome[i],model=model_index$model[i],.before=1)
+})
+show(model_diagnostics %>% select(outcome,model,n_ids,n_rows,n_ig,n_cg,covariates,singular,dropped_fixed,warnings,error))
+show(model_counts %>% filter(model %in% c("adjusted_core","adjusted_expanded","adjusted_trajectory")) %>%
+       pivot_wider(names_from=visit,values_from=n_observed))
+```
+
+### 4.3 Multiple comparisons
+
+Holm adjustment is applied to raw p-values; legacy Tukey values are reported separately and are not adjusted again. Planned family sizes: difference-in-change 24, cross-sectional 36 (comparative and legacy), baseline-adjusted follow-up differences 24, within-group comparative 36 per group, legacy IG 72, legacy CG 36, IG-only 72. BSA log sensitivity is a one-outcome analysis with two comparative change contrasts; it is not pooled with the primary models. Pointwise confidence intervals are not simultaneous intervals.
+
+```{r}
+#| label: multiplicity
+if(nrow(contrast_all)) {
+  contrast_all <- contrast_all %>% group_by(model,family) %>%
+    mutate(planned_n = case_when(
+      startsWith(family,"legacy_tukey") ~ NA_integer_,
+      model=="bsa_log1p" & family=="difference_in_change" ~ 2L,
+      model=="bsa_log1p" ~ 3L,
+      family %in% c("difference_in_change","baseline_adjusted_followup_difference") ~ 24L,
+      family=="cross_sectional" ~ 36L,
+      family=="within_intervention" & model %in% c("legacy_all_visits","ig_fu3_only") ~ 72L,
+      TRUE ~ 36L),
+      p_holm = if(all(is.na(planned_n))) rep(NA_real_,n()) else p.adjust(p.value,method="holm",n=max(first(planned_n),n())),
+      p_type = if_else(startsWith(family,"legacy_tukey"),"Tukey","raw")) %>% ungroup()
+}
+if(nrow(global_all)) global_all <- global_all %>% group_by(model) %>%
+  mutate(p_holm=p.adjust(p.value,method="holm",n=max(n(),if(first(model)=="bsa_log1p") 1L else length(outcomes)))) %>% ungroup()
+compact <- function(x) {
+  if(!nrow(x)) return(x)
+  x %>% select(any_of(c("outcome","model","family","contrast","estimate","lower.CL","upper.CL","df","p.value","p_holm","p_type")))
+}
+show(if(nrow(contrast_all)) contrast_all %>% filter(!startsWith(family,"legacy_tukey")) %>%
+  group_by(model,family,planned_n) %>% summarise(n_rows=n(),n_estimable=sum(!is.na(p.value)),.groups="drop") else tibble())
+```
+
+### 4.4 Main comparative results (R2.2, R2.9, R2.10, R2.22)
+
+```{r}
+#| label: main-results
+if(nrow(global_all)) show(global_all %>% filter(model %in% c("unadjusted_comparative","adjusted_core","adjusted_expanded","adjusted_trajectory")))
+if(nrow(contrast_all)) show(contrast_all %>% filter(family=="difference_in_change",model %in% c("unadjusted_comparative","adjusted_core","adjusted_expanded","adjusted_trajectory")) %>% compact())
+```
+
+### 4.4.1 V03 comparison of additive and trajectory adjustment
+
+The additive covariate terms of the core model cancel algebraically from difference-in-change contrasts at a common covariate profile. The fitted estimates can still differ from the unadjusted model due to the estimation procedure, missingness and the analysis sample. The trajectory model permits the baseline covariates to have different associations at different visits. This check is not a new endpoint or a causal analysis. Both specifications use the same outcome-specific records; no covariate is selected according to statistical significance. The post-baseline ANCOVA sensitivity uses a different estimand and is retained separately in STEP 5.
+
+```{r}
+#| label: trajectory-comparison
+trajectory_comparison <- contrast_all %>%
+  filter(family == "difference_in_change", model %in% c("adjusted_core", "adjusted_trajectory")) %>%
+  select(outcome, contrast, model, estimate, lower.CL, upper.CL, p.value, p_holm) %>%
+  pivot_wider(names_from = model, values_from = c(estimate, lower.CL, upper.CL, p.value, p_holm))
+show(trajectory_comparison)
+trajectory_global <- global_all %>%
+  filter(model %in% c("adjusted_core", "adjusted_trajectory")) %>%
+  select(outcome, model, p.value, p_holm) %>%
+  pivot_wider(names_from = model, values_from = c(p.value, p_holm))
+show(trajectory_global)
+trajectory_sample_check <- model_diagnostics %>%
+  filter(model %in% c("adjusted_core", "adjusted_trajectory")) %>%
+  select(outcome, model, n_ids, n_rows, n_ig, n_cg) %>%
+  pivot_wider(names_from = model, values_from = c(n_ids, n_rows, n_ig, n_cg)) %>%
+  mutate(same_counts = n_ids_adjusted_core == n_ids_adjusted_trajectory &
+           n_rows_adjusted_core == n_rows_adjusted_trajectory &
+           n_ig_adjusted_core == n_ig_adjusted_trajectory &
+           n_cg_adjusted_core == n_cg_adjusted_trajectory)
+show(trajectory_sample_check)
+```
+
+### 4.5 Updated EMMs and secondary contrasts
+
+EMMs are model-based estimates, not arithmetic means. They are evaluated at the reference grid's mean continuous covariates and default equal weighting over sex levels. Raw observed summaries appear in STEP 3. Positive change is later minus earlier, not necessarily improvement. Higher BASMI indicates worse mobility. PainDETECT measures neuropathic pain features.
+
+```{r}
+#| label: emm-results
+if(nrow(emm_all)) show(emm_all %>% filter(model=="adjusted_core") %>% select(outcome,group,visit,emmean,lower.CL,upper.CL))
+if(nrow(contrast_all)) show(contrast_all %>% filter(model=="adjusted_core",family %in% c("cross_sectional","within_intervention","within_control")) %>% compact())
+```
+
+### 4.6 Reproduction of original results (R2.12 and R2.13)
+
+Submitted reference values: intervention PainDETECT BL vs FU2 p < 0.001, FU1 vs FU2 p = 0.340; intervention BASMI FU1 vs FU2 p = 0.013 (increase, deterioration). Original estimates used the original wide-to-long workflow, which may have duplicated visits. Any difference here must be investigated rather than forcing numerical agreement. The legacy fit uses the cleaned cohort and may therefore not exactly reproduce original estimates.
+
+```{r}
+#| label: legacy-verification
+if(nrow(emm_all)) show(emm_all %>% filter(model=="legacy_all_visits") %>% select(outcome,group,visit,emmean,lower.CL,upper.CL))
+if(nrow(contrast_all)) {
+  show(contrast_all %>% filter(model=="legacy_all_visits",startsWith(family,"legacy_tukey"),outcome %in% c("pain_detect","basmi")) %>% compact())
+  show(contrast_all %>% filter(model=="legacy_all_visits",family=="cross_sectional") %>% compact())
+}
+```
+
+## STEP 5. Attrition and sensitivity analysis (R2.17)
+
+Missingness is evaluated by group, outcome and visit. Control FU3 is structurally absent and is not counted as attrition. BASMI at intervention FU3 is not recorded for any participant; confirm the planned assessment battery, and do not interpret this outcome-level absence as participant dropout. Participants with and without observed core-panel outcomes are compared using baseline descriptives/SMD. This is an outcome-availability proxy, not verified attendance. The visit-row definition is retained only in STEP 1 to distinguish placeholder rows from observed data. Outcome-specific complete-visit sensitivity is a selection-sensitive check, not a correction for informative dropout. The likelihood-based LMM uses available outcomes under the missing-at-random assumption conditional on the model; this assumption cannot be verified from these data.
+
+```{r}
+#| label: attrition
+show(counts %>% filter(expected) %>% select(outcome,group,visit,baseline_n,n_observed,n_missing,pct_observed))
+attrition <- map_dfr(c("followup2","followup3"),function(v) {
+  ids <- visit_flags %>% filter(visit==v, has_core) %>%
+    distinct(coya_id) %>% mutate(observed_core=TRUE)
+  b <- baseline %>% left_join(ids,by="coya_id") %>%
+    mutate(observed_core=replace_na(observed_core,FALSE))
+  if(v=="followup3") b <- b %>% filter(group=="intervention")
+  map_dfr(c("age_years","bmi","basmi","basfi","psqi","vrs_generally","basdai","vrs_back_pain","pain_detect"),function(var) {
+    map_dfr(unique(as.character(b$group)),function(g) {
+      z <- b %>% filter(group==g)
+      x <- z[[var]][z$observed_core]; y <- z[[var]][!z$observed_core]
+      tibble(visit=v,group=g,variable=var,n_observed_core=sum(z$observed_core),
+        n_no_core=sum(!z$observed_core),n_baseline_value_observed=sum(!is.na(x)),
+        n_baseline_value_no_core=sum(!is.na(y)),mean_observed=mean_safe(x),
+        mean_no_core=mean_safe(y),smd=smd(x,y))
+    })
+  })
+})
+show(attrition)
+
+if(nrow(contrast_all)) {
+  show(contrast_all %>% filter(model %in% c("complete_visits","baseline_ancova"),family %in% c("difference_in_change","baseline_adjusted_followup_difference")) %>% compact())
+  show(contrast_all %>% filter(model=="ig_fu3_only",family=="within_intervention") %>% compact())
+}
+```
+
+## STEP 6. Model diagnostics (R2.11, R4)
+
+Residual skewness, Q-Q correlation, association of absolute residuals with fitted values, extreme standardized residuals, singularity, rank deficiency, fitting warnings and errors are reported. These are screening summaries, not formal model validation. If plots are enabled, residual-versus-fitted and Q-Q plots are saved for the trajectory-adjusted models and log1p BSA-Sport sensitivity. No automatic rejection based on Shapiro-Wilk or arbitrary diagnostic thresholds. BSA-Sport log1p contrasts are on the log(1 + score) scale and are not directly comparable in units to original-scale mean differences. Negative BSA-Sport observations, if present, are excluded only from the log1p sensitivity and flagged in STEP 3.
+
+```{r}
+#| label: diagnostics
+show(model_diagnostics %>% filter(model %in% c("adjusted_core","adjusted_expanded","adjusted_trajectory","bsa_log1p")) %>%
+  select(outcome,model,singular,dropped_fixed,residual_sd,residual_skew,residual_fitted_abs_cor,qq_cor,max_abs_std_residual,warnings,error))
+if(nrow(contrast_all)) show(contrast_all %>% filter(model=="bsa_log1p",family=="difference_in_change") %>% compact())
+
+if(make_plots) {
+  for(i in which(model_index$model %in% c("adjusted_trajectory","bsa_log1p"))) {
+    fit <- fits[[i]]$fit
+    if(is.null(fit)) next
+    rr <- residuals(fit); ff <- fitted(fit)
+    png(file.path(out_dir,paste0("diagnostics_",model_index$outcome[i],"_",model_index$model[i],".png")),width=1800,height=900,res=180)
+    par(mfrow=c(1,2))
+    plot(ff,rr,xlab="Fitted",ylab="Residual",main=model_index$outcome[i]); abline(h=0,lty=2)
+    qqnorm(rr,main="Normal Q-Q"); qqline(rr)
+    dev.off()
+  }
+}
+```
+
+## STEP 7. Figure 2 (combined panels A-C; R4)
+
+The original Figure 2 outcomes are retained: overall pain, back pain and PainDETECT. The combined figure contains three panels (A-C), a shared group legend, and no embedded caption. Individual observations and EMMs are derived from the same outcome-specific trajectory-adjusted model sample. FU3 is excluded from the comparative figure. The figure is saved locally as PNG and PDF, without displaying it in the GFM report. Set `make_plots <- FALSE` to suppress plot creation.
+
+```{r}
+#| label: figure2-code
+if (make_plots) {
+  # Install once if needed: install.packages("patchwork")
+  library(patchwork)
+
+  figure2_outcomes <- c("vrs_generally", "vrs_back_pain", "pain_detect")
+  figure2_colors <- c(intervention = "#F8766D", control = "#00BFC4")
+  figure2_labels <- c(intervention = "Intervention", control = "Control")
+
+  make_figure2_panel <- function(v) {
+    ii <- which(model_index$outcome == v &
+                  model_index$model == "adjusted_trajectory")
+    if (length(ii) != 1L || is.null(fits[[ii]]$fit)) {
+      stop("Figure 2 model unavailable: ", v)
+    }
+
+    d <- fits[[ii]]$data
+    e <- emm_all %>%
+      filter(outcome == v, model == "adjusted_trajectory")
+    if (nrow(e) != 6L) {
+      stop("Figure 2 requires six group-by-visit EMMs: ", v)
+    }
+
+    d <- d %>%
+      mutate(x = match(as.character(visit), comparative_visits) +
+               if_else(group == "intervention", -0.16, 0.16))
+    e <- e %>%
+      mutate(x = match(as.character(visit), comparative_visits) +
+               if_else(group == "intervention", -0.16, 0.16))
+
+    ggplot() +
+      geom_point(data = d, aes(x, value, color = group),
+                 position = position_jitter(width = 0.075, height = 0,
+                                            seed = 20261201),
+                 alpha = 0.35, size = 1.5, show.legend = FALSE) +
+      geom_line(data = e, aes(x, emmean, color = group, group = group),
+                linewidth = 0.85) +
+      geom_errorbar(data = e, aes(x, ymin = lower.CL, ymax = upper.CL,
+                                 color = group),
+                    width = 0.07, linewidth = 0.7, show.legend = FALSE) +
+      geom_point(data = e, aes(x, emmean, color = group), size = 3) +
+      scale_x_continuous(breaks = 1:3,
+                         labels = c("Baseline", "Follow-up 1", "Follow-up 2")) +
+      scale_color_manual(values = figure2_colors,
+                         breaks = names(figure2_colors),
+                         labels = unname(figure2_labels[names(figure2_colors)]),
+                         name = NULL, drop = FALSE) +
+      labs(x = NULL, y = label_outcome(v), caption = NULL) +
+      theme_classic(base_size = 12) +
+      theme(axis.text.x = element_text(size = 10),
+            plot.tag = element_text(face = "bold", size = 14),
+            plot.margin = margin(6, 8, 6, 6))
+  }
+
+  figure2_panels <- lapply(figure2_outcomes, make_figure2_panel)
+
+  figure2_combined <- (
+    wrap_plots(figure2_panels, nrow = 1, guides = "collect") +
+      plot_annotation(tag_levels = "A")
+  ) & theme(legend.position = "bottom",
+            legend.direction = "horizontal",
+            legend.text = element_text(size = 11))
+
+  ggsave(file.path(out_dir, "figure2_combined_ABC.png"),
+         plot = figure2_combined, width = 13.5, height = 4.8,
+         units = "in", dpi = 300, bg = "white")
+
+  ggsave(file.path(out_dir, "figure2_combined_ABC.pdf"),
+         plot = figure2_combined, width = 13.5, height = 4.8,
+         units = "in", bg = "white")
+}
+```
+
+## STEP 8. Export and review checkpoints
+
+### 8.1 Manuscript-ready statistical tables (provisional until source confirmation)
+
+The trajectory-adjusted model is recommended as the main comparative model for the revision because baseline age, sex and BMI are allowed to have visit-specific associations with the outcome. This decision is methodological, not based on the p-values. All other fitted models remain available for sensitivity and historical verification. No patient eligibility rule, endpoint hierarchy, score or raw datum is changed. The original-scale BSA-Sport model is retained for comparability, but its results require particular caution given the residual diagnostics; the log1p sensitivity is reported separately. All confidence intervals are pointwise, not multiplicity-adjusted.
+
+```{r}
+#| label: manuscript-tables
+main_model <- "adjusted_trajectory"
+visit_names <- c(baseline = "BL", followup1 = "FU1", followup2 = "FU2", followup3 = "FU3")
+pretty_ci <- function(x, lo, hi, digits=2) {
+  ifelse(is.na(x) | is.na(lo) | is.na(hi), "NA", paste0(fmt(x,digits), " [", fmt(lo,digits), "; ", fmt(hi,digits), "]"))
+}
+pretty_mean <- function(x,s,n) ifelse(is.na(x), paste0("NA (n=",n,")"), paste0(fmt(x,2), " (",fmt(s,2),"); n=",n))
+pretty_median <- function(x,q1,q3,n) ifelse(is.na(x),paste0("NA (n=",n,")"),paste0(fmt(x,2)," [",fmt(q1,2),"; ",fmt(q3,2),"]; n=",n))
+baseline_names <- c(age_years="Age, years",bmi="BMI, kg/m2",duration_of_illness="Disease duration (source units, to confirm)",crp_mg_l="CRP, mg/L",outcome_labels)
+
+# Table 2: original baseline variables and available outcome data. For PA, the
+# denominator is the number with a nonmissing PA classification. Missing is explicit.
+# Raw diagnosis and medication codes are retained in the audit workbook, not interpreted.
+table2_cont <- base_cont %>%
+  mutate(Variable=unname(baseline_names[variable]),
+         Intervention=if_else(variable %in% c("duration_of_illness","crp_mg_l","bsa_sport"),
+                              pretty_median(median_ig,q1_ig,q3_ig,n_ig),pretty_mean(mean_ig,sd_ig,n_ig)),
+         Control=if_else(variable %in% c("duration_of_illness","crp_mg_l","bsa_sport"),
+                         pretty_median(median_cg,q1_cg,q3_cg,n_cg),pretty_mean(mean_cg,sd_cg,n_cg)),
+         SMD=smd, p=pretty_p(p_welch)) %>%
+  select(Variable,Intervention,Control,SMD,p)
+# Welch tests remain in the audit. Do not mix median/IQR descriptions with an
+# unexplained test; omit baseline p-values in the manuscript-facing table.
+table2_cont <- table2_cont %>% select(-p)
+table2_cat <- base_cat %>%
+  filter((variable=="sex" & category=="female") | variable=="pa_category") %>%
+  mutate(Variable=if_else(variable=="sex","Female",paste0("Physical activity: ",category)),
+         cell=paste0(n," (",fmt(percent_available,1),"%); n=",n_available)) %>%
+  select(Variable,group,cell) %>% pivot_wider(names_from=group,values_from=cell) %>%
+  rename(Intervention=intervention,Control=control) %>%
+  mutate(SMD=if_else(Variable=="Female",sex_smd,NA_real_))
+table2_pa_missing <- base_cat %>% filter(variable=="pa_category") %>%
+  distinct(group,n_missing,baseline_n) %>% mutate(Variable="Physical activity: missing",
+    cell=paste0(n_missing,"/",baseline_n)) %>% select(Variable,group,cell) %>%
+  pivot_wider(names_from=group,values_from=cell) %>% rename(Intervention=intervention,Control=control) %>% mutate(SMD=NA_real_)
+table2 <- bind_rows(table2_cont %>% filter(Variable=="Age, years"),
+                    table2_cat %>% filter(Variable=="Female"),
+                    table2_cont %>% filter(Variable!="Age, years"),
+                    table2_cat %>% filter(Variable!="Female"),table2_pa_missing)
+show(cohort_n)
+show(table2)
+
+# Table 3: model-based means on original scales, plus actual observed n
+# used in the model. Values are not the raw arithmetic means.
+table3_emm <- emm_all %>% filter(model==main_model) %>%
+  left_join(model_counts %>% filter(model==main_model),by=c("outcome","model","group","visit")) %>%
+  mutate(Outcome=label_outcome(outcome),Visit=unname(visit_names[as.character(visit)]),
+         cell=paste0(pretty_ci(emmean,lower.CL,upper.CL),"; n=",n_observed)) %>%
+  select(Outcome,group,Visit,cell) %>%
+  pivot_wider(names_from=c(group,Visit),values_from=cell) %>%
+  select(Outcome,any_of(c("intervention_BL","intervention_FU1","intervention_FU2","control_BL","control_FU1","control_FU2")))
+show(table3_emm)
+
+# Table 4: comparative changes and global interaction, with raw and Holm p-values.
+table3_change <- contrast_all %>% filter(model==main_model,family=="difference_in_change") %>%
+  left_join(model_diagnostics %>% filter(model==main_model) %>% select(outcome,n_ig,n_cg),by="outcome") %>%
+  left_join(global_all %>% filter(model==main_model) %>% select(outcome,global_p=p.value,global_holm=p_holm),by="outcome") %>%
+  transmute(Outcome=label_outcome(outcome),Visit=if_else(str_detect(contrast,"followup1"),"FU1","FU2"),
+    n_ig,n_cg,`IG change minus CG change [95% CI]`=pretty_ci(estimate,lower.CL,upper.CL),
+    p=pretty_p(p.value),Holm_p=pretty_p(p_holm),Interaction_p=pretty_p(global_p),Interaction_Holm_p=pretty_p(global_holm))
+show(table3_change)
+
+# Supplementary comparative contrasts and intervention-only FU3 changes.
+table_secondary <- contrast_all %>% filter(model==main_model,family %in% c("cross_sectional","within_intervention","within_control")) %>%
+  transmute(Outcome=label_outcome(outcome),family,contrast,`Estimate [95% CI]`=pretty_ci(estimate,lower.CL,upper.CL),p=pretty_p(p.value),Holm_p=pretty_p(p_holm))
+table_fu3 <- contrast_all %>% filter(model=="ig_fu3_only",family=="within_intervention",str_detect(contrast,"followup3")) %>%
+  transmute(Outcome=label_outcome(outcome),contrast,`Estimate [95% CI]`=pretty_ci(estimate,lower.CL,upper.CL),p=pretty_p(p.value),Holm_p=pretty_p(p_holm))
+show(table_fu3)
+
+# Source-based outcome availability, not verified attendance. BASMI has no
+# FU3 values; absence of a BASMI assessment must not be interpreted as dropout.
+table_availability <- counts %>% filter(expected) %>%
+  mutate(Outcome=label_outcome(outcome),Visit=unname(visit_names[as.character(visit)]),
+    cell=if_else(outcome=="basmi" & visit=="followup3","Not available (0 recorded)",paste0(n_observed,"/",baseline_n," (",fmt(pct_observed,1),"%)"))) %>%
+  select(Outcome,group,Visit,cell) %>% pivot_wider(names_from=c(group,Visit),values_from=cell) %>%
+  select(Outcome,any_of(c("intervention_BL","intervention_FU1","intervention_FU2","intervention_FU3","control_BL","control_FU1","control_FU2")))
+show(table_availability)
+
+# Sensitivity model comparisons: distinct estimands remain explicitly labeled.
+table_sensitivity <- contrast_all %>% filter(
+  (model %in% c("unadjusted_comparative","adjusted_core","adjusted_expanded","complete_visits","bsa_log1p") & family=="difference_in_change") |
+    (model=="baseline_ancova" & family=="baseline_adjusted_followup_difference")) %>%
+  transmute(Outcome=label_outcome(outcome),model,family,contrast,estimate,lower.CL,upper.CL,p.value,p_holm)
+summary_significance <- contrast_all %>% filter(family %in% c("difference_in_change","baseline_adjusted_followup_difference"),model!="legacy_all_visits") %>%
+  group_by(model,family) %>% summarise(n_estimable=sum(!is.na(p.value)),n_raw_p_lt_005=sum(p.value<.05,na.rm=TRUE),n_holm_p_lt_005=sum(p_holm<.05,na.rm=TRUE),.groups="drop")
+show(summary_significance)
+```
+
+Table 2 reports mean (SD) or median [Q1; Q3] and observed denominators, and categorical n (%) among available observations; missing physical activity is explicitly reported. SMDs are signed, intervention minus control, and descriptive. Table 3 uses outcome-specific analytic samples. Table 4 reports the difference in change from baseline, not a difference of within-group p-values. FU3 results are noncomparative and should be supplementary. The clinical team must confirm whether all 71 baseline participants are eligible, BASMI scoring, the registered endpoints, disease and medication codes, and the intended FU3 assessment battery before manuscript finalization.
+
+### 8.2 Full audit export
+
+Manuscript-facing p-values are formatted as in STEP 4.1. The underlying audit worksheets retain full-precision numeric p-values for reproducibility and further calculations.
+
+This version is provisional. No statistical response to reviewers should claim the reanalysis has been completed until the data audit, model failures, missing covariates and diagnostics have been reviewed. The clinical team must confirm participant flow, eligibility (including axial involvement in participants coded PsA), registered endpoints, BASMI scoring and source discrepancies, medication and adherence data, and interpretation/MCID thresholds. No causal inference or superiority of supervised versus self-directed yoga can be established by this analysis.
+
+```{r}
+#| label: export
+export_tables <- list(
+  input_coding=coding_audit, numeric_parse=numeric_parse_audit,
+  invalid_rows=invalid_rows, conflict_counts=conflict_counts,
+  basmi_audit=basmi_merge_audit, visit_counts=visit_n,
+  baseline_continuous=base_cont, baseline_categorical=base_cat,
+  baseline_sex_smd=tibble(variable="female",smd=sex_smd),
+  outcome_counts=counts, observed_summary=observed_summary, range_flags=range_flags,
+  model_diagnostics=model_diagnostics, model_counts=model_counts,
+  emmeans=emm_all, contrasts=contrast_all, global_interactions=global_all,
+  attrition=attrition, visit_evidence=visit_evidence,
+  disease_evidence=disease_evidence, baseline_denominators=baseline_denominators,
+  baseline_bmi_subset=baseline_bmi_subset, sf36_pair_audit=sf36_pair_audit,
+  bsa_pa_audit=bsa_pa_audit, basmi_component_audit=basmi_component_audit,
+  basmi_disagree_summary=basmi_disagreement_summary,
+  trajectory_comparison=trajectory_comparison, trajectory_global=trajectory_global,
+  trajectory_sample_check=trajectory_sample_check,
+  manuscript_table2=table2, manuscript_table3_emm=table3_emm,
+  manuscript_table3_change=table3_change, manuscript_secondary=table_secondary,
+  manuscript_fu3=table_fu3, manuscript_availability=table_availability,
+  manuscript_sensitivity=format_p_columns(table_sensitivity), significance_summary=summary_significance)
+if(export_excel) {
+  # writexl cannot export zero-column tables or Inf values reliably.
+  export_tables <- export_tables %>% keep(~ncol(.x)>0) %>%
+    map(~mutate(.x,across(where(is.numeric),~replace(.x,!is.finite(.x),NA_real_))))
+  write_xlsx(export_tables,file.path(out_dir,"yoga_revision_tables_v08.xlsx"))
+}
+show(tibble(check=c("Conflicting participant-visit-variable cells","Non-numeric input cells","Range flags","Model errors","Singular models","Rank deficient models"),
+            count=c(sum(conflict_counts$n_conflicting_cells),sum(numeric_parse_audit$nonnumeric),sum(range_flags$n_flagged),
+                    sum(!is.na(model_diagnostics$error)),sum(model_diagnostics$singular,na.rm=TRUE),sum(model_diagnostics$dropped_fixed>0,na.rm=TRUE))))
+cat("```text\n", paste(capture.output(sessionInfo()), collapse = "\n"), "\n```\n", sep = "")
+```
+
+### 8.3 Publication-ready supplementary document (S1-S6)
+
+The supplementary document follows the final in-text citation order in the 14:37 manuscript. It is generated directly from the same fitted models and aggregate data as STEP 8.1. No model is refitted and no p-value is recalculated in this export. The full audit workbook is retained separately. The Word export uses landscape A4, editable tables, repeating column headers, non-splitting rows, English labels, decimal points, and table-specific explanatory notes. The document is regenerated on each render when `export_supplementary_docx` is TRUE. Review the Word file after rendering, particularly if source data or model availability change.
+
+```{r}
+#| label: supplementary-document
+# Install once if necessary:
+# install.packages(c("officer", "flextable"))
+
+if (export_supplementary_docx) {
+  required_supp_packages <- c("officer", "flextable")
+  missing_supp_packages <- required_supp_packages[
+    !vapply(required_supp_packages, requireNamespace, logical(1), quietly = TRUE)
+  ]
+  if (length(missing_supp_packages)) {
+    stop("Install supplementary export packages: ",
+         paste(missing_supp_packages, collapse = ", "))
+  }
+
+  # Formatting is presentation only. Explicit English decimal separator.
+  supp_num <- function(x, digits = 2L) {
+    z <- rep("NA", length(x))
+    ok <- is.finite(x)
+    z[ok] <- formatC(x[ok], format = "f", digits = digits,
+                     decimal.mark = ".", big.mark = "")
+    z[z == paste0("-0.", strrep("0", digits))] <-
+      paste0("0.", strrep("0", digits))
+    z
+  }
+  supp_p <- function(x) {
+    ifelse(is.na(x), "NA", ifelse(x < 0.001, "<0.001",
+      ifelse(x > 0.999, ">0.999", supp_num(x, 3L))))
+  }
+  supp_ci_num <- function(x) {
+    # Preserve the sign of nonzero values close to zero (e.g. BASMI CI 0.004).
+    ans <- supp_num(x, 2L)
+    tiny <- is.finite(x) & x != 0 & abs(x) < 0.005
+    ans[tiny] <- supp_num(x[tiny], 3L)
+    ans
+  }
+  supp_ci <- function(x, lo, hi) {
+    ifelse(is.finite(x) & is.finite(lo) & is.finite(hi),
+           paste0(supp_ci_num(x), " [", supp_ci_num(lo), "; ",
+                  supp_ci_num(hi), "]"), "NA")
+  }
+  supp_yes_no <- function(x) ifelse(is.na(x), "NA", ifelse(x, "Yes", "No"))
+  supp_models <- c(
+    adjusted_trajectory = "Main adjusted",
+    unadjusted_comparative = "Unadjusted",
+    adjusted_core = "Additive-adjusted",
+    adjusted_expanded = "Expanded-adjusted",
+    complete_visits = "Complete visits",
+    baseline_ancova = "Baseline-adjusted ANCOVA",
+    bsa_log1p = "Log-transformed BSA-Sport",
+    ig_fu3_only = "IG only (BL-FU3)"
+  )
+  supp_model_label <- function(x) unname(supp_models[as.character(x)])
+  supp_group <- function(x) ifelse(x == "intervention", "IG", "CG")
+  supp_contrast_label <- function(x) {
+    x %>%
+      stringr::str_replace_all(c("followup1" = "FU1", "followup2" = "FU2",
+                                "followup3" = "FU3", "baseline" = "BL")) %>%
+      stringr::str_replace("^intervention: ", "") %>%
+      stringr::str_replace("^control: ", "")
+  }
+  supp_outcome_order <- function(x) match(x, outcomes)
+  supp_foot_common <- paste(
+    "IG, intervention group; CG, control group; BL, baseline; FU1, Follow-up1;",
+    "FU2, Follow-up2; FU3, Follow-up3; CI, confidence interval."
+  )
+  supp_abbreviations <- paste(
+    "VRS, verbal rating scale; BASMI, Bath Ankylosing Spondylitis Metrology Index;",
+    "BASFI, Bath Ankylosing Spondylitis Functional Index; BASDAI, Bath Ankylosing",
+    "Spondylitis Disease Activity Index; BSA-Sport, Physical Activity, Exercise,",
+    "and Sport Questionnaire; SF-36, Short Form-36; PSQI, Pittsburgh Sleep Quality Index."
+  )
+
+  # S1: available measurements before covariate exclusions.
+  supp_s1 <- counts %>%
+    filter(expected) %>%
+    arrange(supp_outcome_order(outcome)) %>%
+    mutate(Outcome = label_outcome(outcome),
+           cell = if_else(outcome == "basmi" & visit == "followup3" & n_observed == 0L,
+                          "Not recorded", as.character(n_observed)),
+           column = paste(supp_group(group), unname(visit_names[as.character(visit)]))) %>%
+    select(Outcome, column, cell) %>%
+    pivot_wider(names_from = column, values_from = cell) %>%
+    select(Outcome, `IG BL`, `IG FU1`, `IG FU2`, `IG FU3`, `CG BL`, `CG FU1`, `CG FU2`)
+  supp_n_ig <- cohort_n$baseline_n[as.character(cohort_n$group) == "intervention"]
+  supp_n_cg <- cohort_n$baseline_n[as.character(cohort_n$group) == "control"]
+  stopifnot(length(supp_n_ig) == 1L, length(supp_n_cg) == 1L)
+  note_s1 <- paste0(
+    "Values are numbers of participants with available outcome measurements before exclusion for missing covariates. Baseline population: IG, n = ",
+    supp_n_ig, "; CG, n = ", supp_n_cg, ". FU3 was not performed in the CG. ",
+    "No BASMI measurements were recorded at FU3 in the current IG data. Outcome availability does not necessarily indicate attendance. ",
+    supp_foot_common, " ", supp_abbreviations)
+
+  # S2: 36 cross-sectional and 36 within-group comparisons per group.
+  supp_s2 <- contrast_all %>%
+    filter(model == main_model, family %in% c("cross_sectional", "within_intervention", "within_control")) %>%
+    arrange(supp_outcome_order(outcome), match(family, c("cross_sectional", "within_intervention", "within_control"))) %>%
+    transmute(Outcome = label_outcome(outcome),
+              Comparison = recode(family, cross_sectional = "Between groups",
+                                  within_intervention = "Within IG", within_control = "Within CG"),
+              Contrast = supp_contrast_label(contrast),
+              `Estimate [95% CI]` = supp_ci(estimate, lower.CL, upper.CL),
+              `Unadjusted p` = supp_p(p.value), `Holm-adjusted p` = supp_p(p_holm))
+  note_s2 <- paste(
+    "Estimates are from the main longitudinal mixed-effects models adjusted for baseline age, sex, BMI and their interactions with visit.",
+    "Between-group contrasts are IG minus CG at a given visit; within-group contrasts are later minus earlier visit.",
+    "Confidence intervals are pointwise 95% intervals. Holm correction was applied separately across 36 cross-sectional contrasts, 36 within-IG contrasts and 36 within-CG contrasts.",
+    supp_foot_common, supp_abbreviations)
+
+  # S3: sensitivity contrasts on the original analysis scales; sample counts
+  # are total unique participants included in each fitted model, not visit n.
+  supp_s3_source <- contrast_all %>%
+    filter((model %in% c("unadjusted_comparative", "adjusted_core", "adjusted_expanded",
+                         "complete_visits", "bsa_log1p") & family == "difference_in_change") |
+             (model == "baseline_ancova" & family == "baseline_adjusted_followup_difference")) %>%
+    left_join(model_diagnostics %>% select(outcome, model, n_ig, n_cg),
+              by = c("outcome", "model"))
+  supp_s3 <- supp_s3_source %>%
+    arrange(supp_outcome_order(outcome), match(model, names(supp_models))) %>%
+    transmute(Outcome = label_outcome(outcome), Model = supp_model_label(model),
+              Contrast = if_else(model == "baseline_ancova", supp_contrast_label(contrast),
+                paste0(if_else(str_detect(contrast, "followup1"), "FU1", "FU2"), " vs BL")),
+              `IG / CG, n` = paste0(n_ig, " / ", n_cg),
+              `Estimate [95% CI]` = supp_ci(estimate, lower.CL, upper.CL),
+              `Unadjusted p` = supp_p(p.value), `Holm-adjusted p` = supp_p(p_holm))
+  note_s3 <- paste(
+    "Except for baseline-adjusted ANCOVA, contrasts estimate change in IG minus change in CG from baseline to the stated follow-up.",
+    "ANCOVA contrasts estimate IG minus CG at follow-up conditional on baseline outcome and baseline covariates; this is a distinct estimand.",
+    "IG / CG, n refers to total unique participants in each fitted outcome-specific model, not the number observed at a particular visit.",
+    "Additive-adjusted models include baseline age, sex and BMI; expanded models additionally include baseline overall pain, BASFI and PSQI, excluding the baseline value of the modeled outcome where applicable.",
+    "Complete-visit models use additive adjustment and participants with observations at all three comparative visits.",
+    "The BSA-Sport log-transformed sensitivity model uses additive adjustment and estimates on the log(1 + score) scale, without back-transformation.",
+    "Holm correction was applied within each model-specific family of 24 contrasts, or two contrasts for the BSA-Sport log-transformed model.",
+    "Confidence intervals are pointwise 95% intervals. The BSA-Sport ANCOVA fit was singular in the current analysis (see S6).",
+    supp_foot_common, supp_abbreviations)
+
+  # S4: retain only FU3 contrasts, but preserve their original Holm family.
+  supp_s4 <- contrast_all %>%
+    filter(model == "ig_fu3_only", family == "within_intervention", str_detect(contrast, "followup3")) %>%
+    arrange(supp_outcome_order(outcome)) %>%
+    transmute(Outcome = label_outcome(outcome), Contrast = supp_contrast_label(contrast),
+              `Estimate [95% CI]` = supp_ci(estimate, lower.CL, upper.CL),
+              `Unadjusted p` = supp_p(p.value), `Holm-adjusted p` = supp_p(p_holm))
+  note_s4 <- paste(
+    "Estimates are from separate unadjusted intervention-only mixed-effects models with categorical visit and a participant-specific random intercept.",
+    "Only contrasts involving FU3 are displayed. Holm correction uses the original planned family of 72 within-IG comparisons across outcomes and four visits; it was not recalculated for the displayed subset.",
+    "Confidence intervals are pointwise 95% intervals. No FU3 BASMI measurements were recorded, and no corresponding CG data were available.",
+    supp_foot_common, supp_abbreviations)
+
+  # S5: keep both availability-group denominators and variable-specific n.
+  supp_s5 <- attrition %>%
+    arrange(match(as.character(visit), c("followup2", "followup3")),
+            match(group, c("intervention", "control")),
+            match(variable, c("age_years", "bmi", "basmi", "basfi", "psqi", "vrs_generally", "basdai", "vrs_back_pain", "pain_detect"))) %>%
+    transmute(Visit = unname(visit_names[as.character(visit)]), Group = supp_group(group),
+              Characteristic = unname(baseline_names[variable]),
+              `With outcomes, N` = n_observed_core, `Without outcomes, N` = n_no_core,
+              `With outcomes, mean (n)` = paste0(supp_num(mean_observed), " (", n_baseline_value_observed, ")"),
+              `Without outcomes, mean (n)` = paste0(supp_num(mean_no_core), " (", n_baseline_value_no_core, ")"),
+              SMD = supp_num(smd, 3L))
+  note_s5 <- paste(
+    "Availability was defined as at least one core-panel outcome, excluding SF-36 and BSA-Sport, at FU2 and (IG only) FU3.",
+    "N is the number of participants in each availability category; n in parentheses is the number with a nonmissing value of the stated baseline characteristic.",
+    "Signed standardized mean differences (SMDs) compare participants with available core outcomes minus those without available core outcomes.",
+    "Outcome availability does not necessarily indicate attendance, and the comparison cannot establish the missing data mechanism.",
+    supp_foot_common, supp_abbreviations)
+
+  # S6: exclude historical reproduction models, not sensitivity models.
+  supp_diag_source <- model_diagnostics %>% filter(model != "legacy_all_visits")
+  supp_s6 <- supp_diag_source %>%
+    arrange(supp_outcome_order(outcome), match(model, names(supp_models))) %>%
+    transmute(Outcome = label_outcome(outcome), Model = supp_model_label(model),
+              `IG / CG, n` = paste0(n_ig, " / ", if_else(model == "ig_fu3_only", "NA", as.character(n_cg))),
+              `Total n` = n_ids, `Obs., n` = n_rows,
+              Singular = supp_yes_no(singular), `Dropped fixed` = dropped_fixed,
+              `Residual skewness` = supp_num(residual_skew, 3L),
+              `Residual SD` = supp_num(residual_sd, 3L),
+              `Abs. res.-fitted r` = supp_num(residual_fitted_abs_cor, 3L),
+              `Q-Q r` = supp_num(qq_cor, 3L),
+              `Max. abs. std. res.` = supp_num(max_abs_std_residual, 3L))
+  note_s6 <- paste(
+    "Diagnostics are reported for the main and sensitivity models and the separate intervention-only models. Legacy models used solely for historical reproducibility are omitted.",
+    "Total n is the number of unique participants; observations are repeated outcome measurements. NA in the CG column for IG-only models means not applicable.",
+    "Singular indicates a singular random-effects fit; dropped fixed indicates the number of fixed-effect design columns dropped because of rank deficiency.",
+    "Residual SD is the fitted residual standard deviation (sigma); Abs. res.-fitted r is the Pearson correlation between absolute residuals and fitted values; Q-Q r is the correlation between ordered residuals and theoretical standard-normal quantiles; Max. abs. std. res. is the maximum absolute residual divided by sigma.",
+    "Numerical diagnostics are descriptive and complement visual residual-versus-fitted and normal Q-Q plots. No universal cutoff is assumed.",
+    "Model specifications are defined in the Statistical Analysis section and S3. Main adjusted includes covariate-by-visit interactions; IG only is unadjusted.",
+    "BSA-Sport ANCOVA had a singular fit in the current analysis; its estimates require caution. Residual diagnostics for log-transformed BSA-Sport are on the transformed scale.",
+    supp_foot_common, supp_abbreviations)
+
+  # Guard against incomplete tables, unrecognized labels or unsuccessful fits.
+  # The expected dimensions follow the current 12-outcome design.
+  supp_tables <- list(S1 = supp_s1, S2 = supp_s2, S3 = supp_s3,
+                      S4 = supp_s4, S5 = supp_s5, S6 = supp_s6)
+  stopifnot(
+    nrow(supp_s1) == length(outcomes),
+    nrow(supp_s2) == length(outcomes) * 9L,
+    nrow(supp_s3) == length(outcomes) * 10L + 2L,
+    nrow(supp_s4) == (length(outcomes) - 1L) * 3L,
+    nrow(supp_s5) == 27L,
+    nrow(supp_s6) == nrow(model_index) - length(outcomes),
+    !anyNA(supp_s3$Model), !anyNA(supp_s5$Characteristic), !anyNA(supp_s6$Model),
+    all(is.na(supp_diag_source$error) | supp_diag_source$error == "")
+  )
+  if (any(is.na(supp_diag_source$singular))) stop("Missing model diagnostic status; review audit before publication export.")
+  # Current source has no BASMI FU3 data; if that changes, update S1/S4 notes and
+  # the expected S4 row count before publishing. Report any fit warnings locally.
+  if (any(!is.na(supp_diag_source$warnings) & nzchar(supp_diag_source$warnings))) {
+    show(supp_diag_source %>% filter(!is.na(warnings), nzchar(warnings)) %>% select(outcome, model, warnings))
+  }
+
+  # Layout: landscape A4, width budget 10.3 inches, editable Word tables.
+  supp_doc <- officer::read_docx()
+  supp_doc <- officer::body_set_default_section(supp_doc, value = officer::prop_section(
+    page_size = officer::page_size(orient = "landscape", width = 11.69, height = 8.27),
+    page_margins = officer::page_mar(top = 0.60, bottom = 0.60, left = 0.65, right = 0.65)
+  ))
+  supp_doc <- officer::body_add_par(supp_doc, "Supplementary Material", style = "heading 1")
+  supp_doc <- officer::body_add_par(supp_doc, "Clinical and patient-reported outcomes in the yoga intervention study", style = "Normal")
+  supp_titles <- c(
+    S1 = "Availability of outcome measurements by study group and visit",
+    S2 = "Secondary within-group and cross-sectional comparisons",
+    S3 = "Sensitivity analyses of longitudinal outcomes",
+    S4 = "Exploratory longitudinal analyses including Follow-up3 in the intervention group",
+    S5 = "Baseline characteristics according to follow-up outcome availability",
+    S6 = "Residual diagnostics of longitudinal mixed-effects models"
+  )
+  supp_notes <- list(S1 = note_s1, S2 = note_s2, S3 = note_s3,
+                     S4 = note_s4, S5 = note_s5, S6 = note_s6)
+  supp_widths <- list(
+    S1 = c(2.55, rep(1.09, 7)),
+    S2 = c(2.20, 1.65, 2.00, 2.15, 1.05, 1.15),
+    S3 = c(1.75, 2.10, 1.35, 1.00, 2.00, 0.95, 1.05),
+    S4 = c(2.55, 2.25, 2.65, 1.20, 1.55),
+    S5 = c(0.60, 0.65, 2.20, 1.25, 1.25, 1.55, 1.55, 1.15),
+    S6 = c(1.55, 1.65, 0.82, 0.55, 0.60, 0.65, 0.66, 0.78, 0.75, 0.80, 0.57, 0.82)
+  )
+  supp_make_ft <- function(d, widths, font_size = 9) {
+    stopifnot(ncol(d) == length(widths), sum(widths) <= 10.30)
+    ft <- flextable::flextable(as.data.frame(d))
+    ft <- flextable::theme_booktabs(ft)
+    ft <- flextable::font(ft, fontname = "Arial", part = "all")
+    ft <- flextable::fontsize(ft, size = font_size, part = "all")
+    ft <- flextable::bold(ft, part = "header")
+    ft <- flextable::bg(ft, bg = "#EDEDED", part = "header")
+    ft <- flextable::padding(ft, padding.top = 3, padding.bottom = 3,
+                            padding.left = 4, padding.right = 4, part = "all")
+    ft <- flextable::valign(ft, valign = "center", part = "all")
+    ft <- flextable::align(ft, align = "center", part = "all")
+    left <- intersect(names(d), c("Outcome", "Characteristic", "Model", "Comparison", "Contrast"))
+    if (length(left)) ft <- flextable::align(ft, j = left, align = "left", part = "all")
+    ft <- flextable::width(ft, j = seq_along(widths), width = widths, unit = "in")
+    ft <- flextable::set_table_properties(
+      ft,
+      layout = "fixed",
+      align = "center",
+      opts_word = list(split = FALSE)
+      )
+    ft
+  }
+  for (nm in names(supp_tables)) {
+    if (nm != "S1") supp_doc <- officer::body_add_break(supp_doc)
+    supp_doc <- officer::body_add_par(supp_doc, paste0("Supplementary Table ", nm, ". ", supp_titles[[nm]], "."), style = "heading 2")
+    ft <- supp_make_ft(supp_tables[[nm]], supp_widths[[nm]], font_size = if (nm == "S6") 8 else 9)
+    supp_doc <- flextable::body_add_flextable(supp_doc, value = ft)
+    supp_doc <- officer::body_add_fpar(supp_doc, officer::fpar(
+      officer::ftext(supp_notes[[nm]], officer::fp_text(font.family = "Arial", font.size = 9)),
+      fp_p = officer::fp_par(text.align = "left", padding.top = 5, padding.bottom = 3)
+    ))
+  }
+  supp_file <- file.path(out_dir, "yoga_supplementary_material_v08.docx")
+  print(supp_doc, target = supp_file)
+  stopifnot(file.exists(supp_file), file.info(supp_file)$size > 0)
+  show(tibble(Table = names(supp_tables), Rows = vapply(supp_tables, nrow, integer(1)),
+              Title = unname(supp_titles)))
+  cat("\nSupplementary Word document exported: ", supp_file, "\n\n", sep = "")
+}
+```
+
+## STEP 9. Manuscript revision: exact replacement instructions
+
+The following English text is intended for integration by the study authors, not an already revised manuscript. The current-text excerpts are taken from `ms_without_title_Author_Statement(1).docx` (the supplied manuscript); typographic dashes and nonbreaking spaces are normalized for searchability. Proposed replacements are based on the verified v04 outputs. The numerical analysis, models, source data, and participant inclusion rules in v06 are identical to v04. If the underlying data, confirmed eligibility, scoring, or model specification changes, regenerate the tables and recheck all numerical statements in this section before using them. The protocol-defined endpoint hierarchy is not changed. The comparative model was selected for methodological reasons during revision, not according to its p-values. No clinical manuscript sections are rewritten except for the statistical wording explicitly identified below.
+
+### 9.1 Abstract and Methods
+
+#### 9.1.1 Abstract, Results
+
+**Current manuscript text (locate and replace):**
+
+> Compared with the CG, the IG showed significantly lower back pain at Follow-up1 (3.6 [2.8-4.4] vs. 5.1 [4.2-6]; p=0.019) and lower PainDETECT scores at Follow-up2 (8.1 [6-10.1] vs. 11.4 [9-13.8]; p=0.038). Within the IG, pain improved from baseline to Follow-up2 (11.1 [9.1-13] vs. 8.1 [6-10.1]; p<0.001), and patient-reported disease activity improved from baseline to Follow-up3 (4.7 [4-5.4] vs. 3.5 [2.7-4.4]; p=0.041), while BASMI scores worsened between Follow-up1 and Follow-up2 (1.8 [1.4-2.2] vs. 2.2 [1.9-2.6]; p=0.013).
+
+**Replacement text:**
+
+In the adjusted longitudinal analyses, none of the 24 between-group differences in change from baseline to weeks 12 and 24, or the 12 global group-by-visit interaction tests, remained statistically significant after Holm correction. The adjusted between-group difference in change in back pain at week 12 was -0.46 (95% CI -1.60 to 0.68; Holm-adjusted p > 0.999), and in PainDETECT at week 24 it was -0.64 (95% CI -2.91 to 1.64; Holm-adjusted p > 0.999). BASMI showed a nominal between-group difference in change at week 24 (-0.51, 95% CI -1.00 to -0.03; unadjusted p = 0.037; Holm-adjusted p = 0.883).
+
+**Editorial note (not for manuscript):** Abstract Methods currently reports 68 enrolled participants. The analysis files contain 71 participants with baseline records, but this is not a verified enrollment count. Confirm enrollment and eligibility before changing the abstract sample size. The authors must also revise the abstract Conclusion to avoid efficacy, equivalence, or supervision-specific claims; see STEP 9.5.
+
+#### 9.1.2 Section 2.6, Statistical Analysis (replace entire paragraph)
+
+**Current manuscript text (locate and replace):**
+
+> Linear mixed-effects models (lme4::lmer) assessed longitudinal changes, with visit, group, and their interaction as fixed effects and a random intercept for participant ID. Estimated marginal means (95% CI) were computed with emmeans, with pairwise comparisons for between-group and within-group changes. Additional mixed models examined associations with selected predictors. Estimates and p-values were obtained with broom.mixed; p < 0.05 was considered significant. Analyses were conducted in R 4.4.1. Prior to the study, no sample size calculation or statistical power analysis was conducted.
+
+**Replacement text:**
+
+Baseline characteristics were summarized using means and standard deviations (SD) or medians and interquartile ranges (IQR), as appropriate, with mean (SD) used for approximately symmetric variables and median (IQR) for skewed variables, and categorical variables using counts and percentages among participants with available data. Variable-specific denominators and missing values were reported. Baseline imbalances were quantified using standardized mean differences (SMDs; intervention minus control). Exploratory baseline comparisons used Welch’s t-test for continuous variables and Fisher’s exact test for categorical variables; these tests were not used to select adjustment covariates.
+
+For each of the 12 outcomes, longitudinal comparisons between groups were restricted to baseline, 12 weeks and 24 weeks. Linear mixed-effects models were fitted by restricted maximum likelihood, with a participant-specific random intercept and fixed effects for group, categorical visit, their interaction, baseline age, sex and BMI, and interactions between each baseline covariate and visit. Baseline group means were not constrained to be equal. Estimated marginal means (EMMs) were calculated at the mean continuous covariate values of the outcome-specific model reference grid, with equal weighting over sex levels. The principal comparative estimates were between-group differences in change from baseline to weeks 12 and 24 (intervention minus control). A joint two-degree-of-freedom test assessed the group-by-visit interaction. Degrees of freedom were approximated using the Satterthwaite method.
+
+Effect estimates are presented with pointwise 95% confidence intervals (CIs), unadjusted p-values and Holm-adjusted p-values. Holm correction was applied separately within each model specification to the 24 between-group differences in change and to the 12 global interaction tests. Secondary cross-sectional contrasts (36 tests) and within-group contrasts (36 tests per group) were adjusted in separate families. FU3 data were analyzed separately using intervention-only mixed models with visit as a fixed effect and a participant random intercept; multiplicity was controlled across the planned 72 within-intervention contrasts, including contrasts not involving FU3. Non-estimable comparisons were not interpreted. Analyses are exploratory; multiplicity control was introduced for this revision, not prospectively prespecified.
+
+Available outcome observations were analyzed without imputation; models including baseline covariates required complete values for those covariates. Likelihood-based mixed-model inference assumes that missing outcomes are missing at random conditional on the observed data and model assumptions. Outcome availability was summarized by group and visit; absent control FU3 assessments and unperformed BASMI assessments at FU3 were treated as structurally unavailable, not as participant dropout. Baseline characteristics of participants with and without observed core outcomes at week 24 and, in the intervention group, at FU3 were compared descriptively using SMDs. Sensitivity analyses included unadjusted models, additive age-, sex- and BMI-adjusted models, additional additive adjustment for baseline BASFI, PSQI and overall pain where these were not the modeled outcome, post-baseline models adjusted for the corresponding baseline outcome and core covariates, and additive adjusted models restricted to participants with all three comparative outcome measurements.
+
+Conditional residual distributions and variance patterns were assessed using residual-versus-fitted and normal Q-Q plots, supplemented by numerical diagnostics, checks for singular fits and rank deficiency. BSA-Sport showed pronounced residual skewness and heteroscedasticity on the original scale; a log(1 + score) model with additive baseline covariate adjustment was fitted as a sensitivity analysis. Its two change contrasts were adjusted as a separate family. No a priori sample size calculation was conducted, and no retrospective power calculation was performed. All tests were two-sided; Holm-adjusted p-values below 0.05 were considered statistically significant within their respective families. Pointwise CIs do not provide simultaneous coverage. Analyses were conducted in R 4.5.1 using lme4, lmerTest and emmeans.
+
+**Editorial note (not for manuscript):** The proposed text describes the revised v04/v06 analysis, including the actual multiplicity families and sensitivity models. The older predictor-association models are not part of this revised analysis. Do not retain their results without separately documenting and verifying their methods and multiplicity. Confirm the timing of FU3 against the protocol; use FU3 consistently in the meantime.
+
+### 9.2 Results: replacement paragraphs
+
+All numerical text below is provisional until the clinical team confirms the analysis population and BASMI source records. Pointwise 95% CIs and Holm-adjusted p-values are distinguished throughout.
+
+#### 9.2.1 Section 3, Results (opening paragraph)
+
+**Current manuscript text (locate and replace):**
+
+> Data from 67 patients were included in this study. Baseline characteristics are summarized in Table 2. The CONSORT flow diagram is presented in Figure 1. There were 76.3% female patients with a mean age of  43.08 ± 10.76 years in  the intervention group and 72.4% female with a mean age of 48.24 ± 11.12 years in the control group. Physical activity levels were not different between the groups at baseline (BSA-Sport Intervention: 192.8 [96.9-288.6] vs. BSA-Sport Control: 194.4 [72-316.8]; p = 0.983). Table 3 shows BASMI outcomes and patient reported outcomes, including within-group and between-group comparisons, along with their respective p-values.
+
+**Replacement text:**
+
+The available analysis dataset contained baseline records for 71 participants (42 in the intervention group [IG] and 29 in the control group [CG]). Baseline characteristics are summarized in Table 2, with variable-specific denominators. The IG included 32 women (76.2%) and had a mean age of 42.05 years (SD 10.76; n = 41), while the CG included 21 women (72.4%) and had a mean age of 48.24 years (SD 11.12; n = 29). Baseline differences were evident in age, BMI, overall pain, BASFI and PSQI (absolute SMDs approximately 0.56 to 0.65). The number of available observations varied by outcome and visit (Supplementary Table S1). Adjusted longitudinal estimated marginal means and differences in change are reported in Tables 3 and 4. None of the 24 comparative change contrasts or 12 global group-by-visit interaction tests remained statistically significant after Holm correction.
+
+**Editorial note (not for manuscript):** Do not describe the 71 baseline records as the verified enrolled or intention-to-treat population. The authors must reconcile Figure 1 and the original 67/68/69 counts. The proposed sample-size wording is conditional on eligibility confirmation. Supplementary table numbering in this section is proposed, not final.
+
+#### 9.2.2 Section 3.1, Pain
+
+**Current manuscript text (locate and replace):**
+
+> General pain (by VRS) differed significantly between groups at baseline being higher in the control group (intervention: 3.7 [3-4.4] vs. control: 5 [4.2-5.8]; p = 0.02), and decreased in both groups over the course of the study. Back pain, (by VRS) was similar in both groups at baseline (intervention: 4.2 [3.4-5] vs. control: 5.2 [4.3-6.1]; p = 0.108), and improved to Follow-up1 in the intervention group while remaining consisten in the control group (intervention: 3.6 [2.8-4.4] vs. control: 5.1 [4.2-6], p=0.019).  Similar results were observed with PainDETECT scores; no group differences at baseline (intervention: 11.1 [9.1-13] vs. control: 13.1 [10.8-15.4]; p = 0.178) and Follow-up1 (intervention: 9.2 [7.2-11.2] vs. control: 11.5 [9.2-13.8]; p = 0.143) while scores improved for the intervention group to Follow-up2 resulting in significant lower scores (intervention: 8.1 [6-10.1] vs. control: 11.4 [9-13.8]; p = 0.038). Additionally in the intervention group PainDETECT scores decreased significantly from Baseline to Follow-up1 (1.87 [0.15 - 3.59]; p = 0.027) and from Follow-up1 to Follow-up2  (3.01 [1.27 - 4.74]; p < 0.001).  EMMs for patient perceived general pain, back pain and PainDETECT scores over the course of the study are visualized in Figure 2.
+
+**Replacement text:**
+
+After adjustment for baseline age, sex and BMI, including their interactions with visit, no between-group difference in change in overall pain, back pain or PainDETECT remained statistically significant after Holm correction. For overall pain, the adjusted between-group difference in change at FU2 was 0.31 (95% CI -0.69 to 1.31; Holm-adjusted p > 0.999). For back pain at FU1, the corresponding estimate was -0.46 (95% CI -1.60 to 0.68; Holm-adjusted p > 0.999), and for PainDETECT at FU2 it was -0.64 (95% CI -2.91 to 1.64; Holm-adjusted p > 0.999). In secondary within-group analysis, the IG PainDETECT score decreased from baseline to FU2 by 2.38 points (change -2.38, 95% CI -3.95 to -0.81; unadjusted p = 0.003; Holm-adjusted p = 0.114). This change did not remain statistically significant after multiplicity correction. Figure 2 displays the observed individual scores and adjusted estimated marginal means for the three pain outcomes.
+
+**Editorial note (not for manuscript):** The original 3.01-point decrease with Tukey p < 0.001 referred to baseline to FU2, not FU1 to FU2 (legacy Tukey p = 0.339). The revised paragraph uses new estimates rather than mixing legacy and revised models.
+
+#### 9.2.3 Section 3.2, Spinal mobility
+
+**Current manuscript text (locate and replace):**
+
+> While BASMI scores did not differ significantly between the two groups at any time point, there was a trend toward improvement in the intervention group from Baseline to Follow-up1. Within-group improvement in BASMI score were observed in the intervention group from Follow-up1 to Follow-up2 (mean change: -0.45, 95% CI: -0.83 to -0.08; p = 0.013) and in the control group from Baseline to Follow-up2 (mean change: -0.73, 95% CI: -1.16 to -0.30; p < 0.001) and from Follow-up1 to Follow-up2 (mean change: -0.47, 95% CI: -0.90 to -0.03; p = 0.031). Moreover, a positive association was observed between patients' BMI and BASMI scores (p = 0.023), indicating that a higher BMI was associated with wores flexibility.
+
+**Replacement text:**
+
+The adjusted between-group differences in BASMI change were -0.37 (95% CI -0.82 to 0.08; Holm-adjusted p > 0.999) at FU1 and -0.51 (95% CI -1.00 to -0.03; unadjusted p = 0.037; Holm-adjusted p = 0.883) at FU2. The global group-by-visit interaction was not statistically significant after Holm correction (unadjusted p = 0.086; Holm-adjusted p > 0.999). In secondary within-group analyses, BASMI increased from FU1 to FU2 in the IG (change 0.35, 95% CI 0.004 to 0.69; unadjusted p = 0.047; Holm-adjusted p > 0.999) and from baseline to FU2 in the CG (change 0.70, 95% CI 0.34 to 1.07; Holm-adjusted p = 0.009). Higher BASMI scores indicate poorer spinal mobility. These within-group changes do not demonstrate a statistically significant difference in change between groups.
+
+**Editorial note (not for manuscript):** Recorded BASMI totals were retained. Ten recorded values disagree with the candidate component-derived scores; clinical source verification is required. The legacy BMI-BASMI association was not re-estimated and is omitted from this replacement.
+
+#### 9.2.4 Section 3.3, Physical function (BASFI and BSA-Sport; replace both paragraphs)
+
+**Current manuscript text (locate and replace):**
+
+> BASFI scores differed significantly between the groups with higher scores in the control group at all measured time points (Baseline: intervention: 2.3 [1.6-3] vs. control: 3.7 [2.9-4.5]; p = 0.015; Follow-up1: intervention: 2 [1.3-2.8] vs. control: 3.3 [2.5-4.1]; p = 0.025; Follow-up2: intervention: 2 [1.3-2.8] vs. control: 3.6 [2.7-4.4]; p = 0.009). The within group comparison did not show significant changes over the cours of the study in either group.  In addition, higher patients´ BMI was associated with higher/worse BASFI scores (β = 0.065, 95% CI 0.007-0.123, p = 0.029) and high BASFI scores were associated with higher general pain (β = 0. 295, 95% CI 0.080-0.509, p = 0.007). Moreover, lower BASFI scores were associated with better/higher SF-36 physical component scores (β = -1.346, 95% CI -2.034 to -0.657, p < 0.001).
+> 
+> While BSA-Sport scores did not show a significant between-group difference over the course of the study, there was a trend toward increasing hours of sport activities in the intervention group and a decline in the control group (Baseline: intervention: 192.8 [96.9-288.6] vs. control: 194.4 [72-316.8]; p = 0.983; Follow-up1: intervention: 258.3 [162.3-354.3] vs. control: 192.3 [78.8-305.9]; p = 0.381; Follow-up2: intervention: 283.9 [182.8-385] vs. control: 162.5 [5.4-319.5]; p = 0.2). No significant influence on questionnaires or clinical assesments was observed when separating into no physical activity vs. physical activity subgroups.
+
+**Replacement text:**
+
+For BASFI, the adjusted between-group differences in change at FU1 and FU2 were 0.10 (95% CI -0.59 to 0.79) and 0.17 (95% CI -0.58 to 0.91), respectively (both Holm-adjusted p > 0.999). For BSA-Sport, the corresponding differences were 101.99 (95% CI -97.57 to 301.54) and 78.91 (95% CI -143.54 to 301.37), respectively (both Holm-adjusted p > 0.999). The original-scale BSA-Sport estimates were imprecise and the residuals showed marked skewness and heteroscedasticity. A log(1 + score) sensitivity analysis improved residual diagnostics and likewise yielded no statistically significant adjusted between-group change contrasts (both Holm-adjusted p = 0.445).
+
+**Editorial note (not for manuscript):** The original BMI-BASFI, BASFI-pain, BASFI-SF-36 and physical-activity subgroup associations were not part of the revised model set. They are intentionally omitted here; if retained, they require a separate verified description of methods, estimates and multiplicity. Do not infer clinical improvement from the numerical BSA-Sport direction.
+
+#### 9.2.5 Section 3.4, Quality of life
+
+**Current manuscript text (locate and replace):**
+
+> Patient perceived well-being (by VRS), SF-36-physical- and -psychological component scores did not differ significantly either between groups at any point or within groups over the course of the study. PSQI scores differed significantly between the groups at baseline with higher scores indicating a worse sleep quality in the control group (intervention: 7.6 [6.4-8.9) vs. control: 10 [8.6-11.5]; p = 0.014). Scores improved in both groups by Follow-up1, yet the difference between the groups remained significant (intervention: 6.8 [5.5-8.1] vs. control: 9 [7.5-10.4]; p = 0.028). By Follow-up2, the intervention group showed further improvement, while the control groups´s scores slightly worsened, resulting in a greater between-group difference (intervention: 6.7 [6.2-9.1] vs. control: 9.5 [8-11]; p = 0.007). At Follow-up3, scores in the intervention group worsened to 7.7 [6.2-9.1]. Although this change was not statistically significant, it remains noteworthy. Additionally, higher PSQI scores were associated with worse BASFI scores (p = 0.003).
+
+**Replacement text:**
+
+The adjusted longitudinal analyses did not identify statistically significant between-group differences in change in patient-assessed well-being, SF-36 physical or psychological component scores, or PSQI after Holm correction. At FU2, the between-group differences in change were 0.34 (95% CI -3.32 to 4.00) for the SF-36 physical component, 4.03 (95% CI -0.66 to 8.72) for the psychological component, and -0.36 (95% CI -1.91 to 1.18) for PSQI (all Holm-adjusted p > 0.999). Baseline PSQI differed descriptively between groups (IG mean 7.62, SD 3.57; CG mean 10.03, SD 3.82; SMD -0.654), but baseline differences do not demonstrate differential improvement.
+
+**Editorial note (not for manuscript):** Keep the section heading. The legacy PSQI-BASFI association was not re-estimated in the current revision and is omitted.
+
+#### 9.2.6 Section 3.5, Disease activity
+
+**Current manuscript text (locate and replace):**
+
+> Between-group comparison did not reveal any group differences in patient perceived disease activity (by VRS) at any point during the study. However, withing-group analysis showed significant improvements in the intervention group from baseline to Follow-up1 (1.26 [0.35 - 2.16]; p = 0.003), Follow-up2 (1.04 [0.13 - 1.96]; p = 0.019) and Follow-up3 (1.15 [0.03 - 2.27]; p = 0.041).  BASDAI scores differed significantly between the two groups at Follow-up2 with lower scores in the Intervention group (Intervention: 3.3 [2.6-4] vs. control: 4.4 [3.6-5.2]; p = 0.048).
+
+**Replacement text:**
+
+For patient-assessed disease activity, the adjusted between-group differences in change at FU1 and FU2 were -0.36 (95% CI -1.38 to 0.66) and -0.06 (95% CI -1.16 to 1.03), respectively (both Holm-adjusted p > 0.999). For BASDAI, the corresponding estimates were -0.27 (95% CI -1.04 to 0.50) and 0.00 (95% CI -0.82 to 0.82), respectively (both Holm-adjusted p > 0.999). In the separate intervention-only analysis, patient-assessed disease activity decreased from baseline to FU3 (change -1.15, 95% CI -2.11 to -0.20; unadjusted p = 0.019; Holm-adjusted p > 0.999). No comparative inference can be made at FU3 because the control group was not assessed at this visit.
+
+#### 9.2.7 Insert after Section 3.5, before Section 3.6
+
+**New paragraph (missing outcome data and sensitivity analyses):**
+
+At FU1, FU2 and FU3, at least one of the recorded outcomes was available for 35/42, 40/42 and 18/42 IG participants, respectively; the corresponding numbers in the CG were 29/29 at FU1 and 22/29 at FU2. Excluding SF-36 and BSA-Sport from the outcome-availability definition, 33/42 IG and 22/29 CG participants had at least one core-panel outcome at FU2. These counts describe the availability of outcome measurements rather than documented attendance. Outcome-specific denominators are reported in Supplementary Table S1. Baseline characteristics were compared according to the availability of core-panel outcomes at FU2 and, in the IG, at FU3 (Supplementary Table S5). Unadjusted, additive-adjusted, expanded additive-adjusted, baseline-outcome-adjusted and complete-visit sensitivity analyses did not identify statistically significant comparative contrasts after Holm correction (Supplementary Table S3). The possibility of informative missingness remains.
+
+**Editorial note:** Missingness reasons are not available in the analysis files. The clinical team must supply them. Complete-visit results are a sensitivity check, not a demonstration that the missing-at-random assumption is satisfied. One BSA-Sport baseline-adjusted model had a singular random-intercept fit; report this limitation in Supplementary Table S3 or its notes rather than treating all sensitivity fits as equally reliable.
+
+### 9.3 Tables and supplementary material: direct replacement instructions
+
+The following tables are generated in STEP 8.1 and written to `yoga_revision_tables_v08.xlsx`. Do not manually copy legacy p-values into these tables. The final manuscript uses Tables 2, 3 and 4 and Supplementary Tables S1-S6 in citation order; STEP 8.3 exports the supplementary document.
+
+| Current manuscript item | Replace with | Source in v08 Excel / QMD |
+|---|---|---|
+| Table 2 (67 participants and physical activity counts only) | Revised baseline table with variable-specific n, mean (SD) or median [Q1; Q3], n (%) for categorical observations, and SMD where calculated. | `manuscript_table2`; STEP 8.1 |
+| Table 3 (legacy EMMs and within-/between-group p-values) | Table 3: trajectory-adjusted EMMs with pointwise 95% CIs and observed n per cell. Table 4: both differences in change, raw/Holm p-values, and global group-by-visit tests. | `manuscript_table3_emm`, `manuscript_table3_change`; STEP 8.1 |
+| Table 3 secondary cross-sectional and within-group comparisons | Supplementary Table S2: retain effect estimates and both p-values. | `manuscript_secondary` |
+| Table 3 FU3 column and FU3 comparisons | Supplementary Table S4: separate intervention-only FU3 supplement. Do not combine these estimates with the comparative adjusted model. | `manuscript_fu3` (FU3 contrasts); `emmeans` filtered to `model = ig_fu3_only` (EMMs) |
+| Outcome-specific sample sizes (new) | Supplementary Table S1: outcome availability by group and visit. | `manuscript_availability` |
+| Completer/noncompleter baseline comparison (new) | Supplementary Table S5: baseline characteristics by availability of core-panel outcomes. | `attrition`; STEP 5 |
+| Sensitivity results (new) | Supplementary Table S3: model-specific effect estimates and adjusted p-values, including model denominators and diagnostic qualifications. | `manuscript_sensitivity`; STEPs 5, 6, 8.1 |
+
+**Table 2 replacement caption:** Baseline characteristics of participants by group. Values are mean (SD), median [Q1; Q3], or n (%) as appropriate, with variable-specific available denominators. Percentages use available observations; missing physical activity responses are reported separately. Standardized mean differences are signed (intervention minus control).
+
+**Table 3 replacement caption:** Adjusted estimated marginal means and pointwise 95% confidence intervals for clinical and patient-reported outcomes at baseline, FU1 and FU2, with the number of observed outcomes contributing to the corresponding trajectory-adjusted model at each visit.
+
+**Table 4 replacement caption:** Adjusted between-group differences in change from baseline at FU1 and FU2 (intervention minus control) and global group-by-visit interaction tests. Confidence intervals are pointwise; p-values are shown before and after Holm adjustment, separately for 24 change contrasts and 12 global interaction tests.
+
+**Physical activity cells in Table 2 (explicit replacement):**
+
+| Baseline physical activity | Intervention (38 available) | Control (29 available) |
+|---|---:|---:|
+| No | 9 (23.7%) | 4 (13.8%) |
+| Low | 7 (18.4%) | 7 (24.1%) |
+| Moderate | 11 (28.9%) | 12 (41.4%) |
+| High | 11 (28.9%) | 6 (20.7%) |
+| Missing, of baseline participants | 4/42 | 0/29 |
+
+**Editorial note:** Verify the disease-duration units, disease coding and medication coding before including them in the final baseline table. Radiographic status, HLA-B27, structural disease measures and other requested clinical descriptors cannot be supplied from this statistical output.
+
+### 9.4 Figure 2
+
+#### 9.4.1 Replace the current Figure 2 caption
+
+**Current manuscript text (locate and replace):**
+
+> Fig. 2 - Estimated marginal means (EMMs) with 95% confidence intervals for verbal rating scale (VRS) pain scores (general and back pain) and PainDETECT scores over time. Values (y-axis) are shown for the control (red) and intervention (blue) groups at baseline, Follow-up1, Follow-up2, and Follow-up3 (y-axis). EMMs are derived from linear mixed-effects models adjusted for repeated measures within participants.
+
+**Replacement text:**
+
+Fig. 2. Observed individual scores and adjusted estimated marginal means (EMMs) with pointwise 95% confidence intervals for overall pain (A), back pain (B), and PainDETECT (C) at baseline, Follow-up1, and Follow-up2. Small dots represent individual observed measurements from the corresponding model-specific analysis samples. Larger points connected by lines represent EMMs, and error bars indicate 95% confidence intervals. EMMs were derived from linear mixed-effects models adjusted for baseline age, sex, BMI, and their interactions with visit, with a participant-specific random intercept. Follow-up3 is not displayed because no corresponding control group data were available.
+
+**Editorial note (not for manuscript):** Replace the original figure with `figure2_combined_ABC.png` or `figure2_combined_ABC.pdf` from the v08 output folder. The three panels are assembled in STEP 7 with a common group legend and no embedded caption.
+
+### 9.5 Statistical wording flags for the Abstract, Discussion and Conclusion (authors to integrate)
+
+These are statistical boundaries, not a rewrite of the clinical Discussion or Conclusion. The manuscript authors remain responsible for clinical context, literature, intervention descriptions, safety and interpretation. Where an existing sentence makes a statistical or causal claim that is not supported by the revision, the suggested replacement below may be used.
+
+#### 9.5.1 Abstract, Conclusion
+
+**Current manuscript text (locate and replace):**
+
+> Additional online yoga combined with movement coaching resulted in small but significant improvements in pain and disease activity. The decline in mobility after supervised training suggest that controlled interventions may achieve better results than self-guided interventions.
+
+**Replacement text:**
+
+The exploratory adjusted analyses did not demonstrate statistically significant between-group differences in change after multiplicity correction. The nonrandomized design, incomplete follow-up and absence of a parallel comparison of supervised and self-directed yoga limit interpretation.
+
+**Editorial note (not for manuscript):** Statistical-only replacement; the authors may add an appropriately qualified clinical interpretation without claiming efficacy, equivalence or safety.
+
+#### 9.5.2 Discussion, opening statistical interpretation
+
+**Current manuscript text (locate and replace):**
+
+> It is important to mention while several findings were statistically significant, the magnitude of both the within-group changes and the between-group differences remained small. Furthermore, different types of interventions were introduced at various time points during the study period. Consequently, observed changes in outcomes should be interpreted in light of the potential additional effects attributable to these interventions.
+
+**Replacement text:**
+
+The revised comparative analyses did not identify statistically significant differences in change after adjustment for multiplicity. The estimates and their confidence intervals reflect substantial uncertainty and should not be interpreted as evidence of equivalence or absence of clinically relevant effects. Because allocation was preference-based and the intervention comprised several components, the adjusted comparisons remain susceptible to residual confounding and do not isolate the effects of individual intervention components.
+
+#### 9.5.3 Other passages requiring author review
+
+| Location / existing claim to locate | Required statistical interpretation |
+|---|---|
+| Discussion 4.1 Pain: claims of significantly reduced neuropathic pain or superior analgesia | PainDETECT captures neuropathic pain features; the revised comparative change contrast was not significant after Holm correction. Distinguish screening scores from a diagnosis. |
+| Discussion 4.2 Spinal mobility: improvement attributed to supervision | Higher BASMI indicates poorer mobility; the difference-in-change at FU2 was not significant after Holm correction. The sequential phases cannot establish supervision-specific benefit. |
+| Discussion 4.3 to 4.6: physical function, quality of life, disease activity and activity trends used to infer efficacy | Describe estimates and uncertainty, not efficacy based on nonsignificant numerical differences. |
+| Conclusion: "does lead to an improvement in spinal mobility and pain" and "benefits can only be sustained" | The adjusted data do not establish comparative superiority or the effect of supervision. |
+| Conclusion: "those opting for yoga did not experience any disadvantage compared with standard care" | A nonsignificant superiority test is not a noninferiority or equivalence test. |
+
+## STEP 10. Statistical response to reviewers (draft, three-column format)
+
+The first column summarizes the actual reviewer requests from `CTIM-D-26-01605-reviews(1).pdf` (Reviewer 2 and Reviewer 4), rather than reproducing the full review. The second column is proposed English response wording. The third column identifies the proposed manuscript locations and the corresponding QMD steps. This is a working response table: the manuscript has not been edited, and the proposed text and table locations must be verified before sending the response to the journal. Only statistical contributions are included; do not present this as a complete reply to the full review.
+
+| Reviewer suggestion (summary) | Draft statistical response | Proposed manuscript location / QMD reference |
+|---|---|---|
+| R2.1: Reconcile sample sizes, allocation and follow-up denominators. | The data audit identified 71 unique participants with baseline records (42 intervention, 29 control). Baseline BASMI, BASDAI and BMI were available for 69, 68 and 67 participants, respectively. Outcome-specific denominators and missing observations are now tabulated in the statistical output. Recruitment and allocation counts and eligibility must be reconciled against the source records before a definitive flow diagram can be provided. | STEP 1, STEP 8.1, STEP 9.2.1; Results, Table 2, Supplementary Table S1; Figure 1 (clinical team confirmation). |
+| R2.2: Account for preference-based allocation and baseline imbalances; avoid causal conclusions. | We fitted revised longitudinal models including group, visit, their interaction, baseline age, sex and BMI, and covariate-by-visit interactions. Additional additive adjustment for baseline BASFI, PSQI and overall pain, where applicable, and baseline-outcome-adjusted models were examined as sensitivity analyses. Adjustment does not eliminate residual or unmeasured confounding. Comparative estimates are interpreted as associations. The post-baseline ANCOVA sensitivity addresses baseline outcome differences using a distinct estimand; additional additive covariates do not directly model covariate-specific changes over time. | STEP 2, STEP 4.4, STEP 9.1.2; Statistical Analysis, Table 2, Tables 3 and 4 and Supplementary Table S3. |
+| R2.8: Address absence of sample size calculation; emphasize precision and effect sizes. | No retrospective power calculation was performed. The revised output emphasizes estimated differences in change with pointwise 95% confidence intervals and adjusted p-values. The modest sample size, incomplete follow-up and resulting uncertainty limit inference. | STEP 9.1.2 and STEP 9.2; Statistical Analysis, Results and Tables 3 and 4; clinical limitations to be integrated by authors. |
+| R2.9: Describe and address multiplicity. | Holm correction was applied to the 24 comparative change contrasts and separately to 12 global interaction tests per model. Cross-sectional and within-group contrasts were adjusted in separate families; the intervention-only analysis used a planned family of 72 contrasts. The correction was introduced during revision and was not prospectively specified. None of the 24 principal comparative contrasts remained significant. | STEP 4.3, STEP 8.1 and STEP 9.1.2; Statistical Analysis, Table 4 and secondary/FU3 supplements. |
+| R2.10: Prioritize adjusted change estimates and group-by-time interactions. | The proposed main comparative results use trajectory-adjusted differences in change and joint group-by-visit interaction tests rather than isolated cross-sectional contrasts. No global interaction or difference in change remained significant after Holm adjustment. FU3 is analyzed separately because no control FU3 data are available. | STEP 4.4, STEP 8.1 and STEP 9.2; Statistical Analysis, Table 4, Results and FU3 supplement. |
+| R2.11: Evaluate assumptions and justify models, particularly BSA-Sport. | Conditional residuals were examined visually and numerically. No main adjusted model was singular or rank deficient. BSA-Sport showed substantial skewness and heteroscedasticity; a log(1 + score) additive-adjusted sensitivity model improved diagnostics and yielded no significant corrected change contrasts. Some tail departures, particularly for BASFI, remain; Gaussian models are treated as working approximations. The original-scale BSA-Sport estimates require caution. The BSA-Sport baseline-adjusted ANCOVA sensitivity had a singular fit and should be interpreted with particular caution. | STEP 6, STEP 9.1.2 and STEP 9.2.4; Statistical Analysis, diagnostic plots and Supplementary Table S3. |
+| R2.12: Correct inconsistent PainDETECT comparisons. | Reproduction of the submitted analysis confirmed that the approximately 3-point reduction was from baseline to FU2, not FU1 to FU2 (legacy Tukey p < 0.001 versus p = 0.339, respectively). In the revised trajectory-adjusted model, the IG baseline-to-FU2 change was -2.38 (95% CI -3.95 to -0.81; Holm p = 0.114). The original text should be replaced using the revised estimates. | STEP 4.6, STEP 9.1.1, STEP 9.2.2; Abstract Results, Section 3.1, Tables 3 and 4 and secondary supplement. |
+| R2.13: Correct BASMI scoring direction. | Higher BASMI indicates poorer mobility. In the revised analysis, IG BASMI increased from FU1 to FU2 (change 0.35, 95% CI 0.004 to 0.69; Holm p > 0.999), whereas CG BASMI increased from baseline to FU2 (0.70, 95% CI 0.34 to 1.07; Holm p = 0.009). These within-group changes do not demonstrate comparative superiority. Ten discrepancies between recorded totals and candidate component-derived scores require source verification. | STEP 1.5, STEP 4.6, STEP 9.2.3; Section 3.2, Tables 3 and 4; source verification pending. |
+| R2.17: Report attrition, missingness assumptions and sensitivity analyses. | Outcome-specific availability is reported. Core outcome observations at FU2 were available in 33/42 IG and 22/29 CG participants; at FU3, in 18/42 IG participants. These are observation counts, not confirmed attendance. Baseline characteristics were compared by outcome availability, and complete-visit sensitivity models did not identify significant adjusted comparative contrasts. Missing-at-random assumptions are stated; informative missingness cannot be excluded. Reasons for missingness require clinical records. Missing outcome values were not imputed; adjusted analyses require observed baseline covariates. | STEP 5, STEP 9.1.2, STEP 9.2.7; Statistical Analysis, Supplementary Tables S1, S3 and S5, limitations. |
+| R2.19 (statistical contribution only): Expand baseline characteristics. | Baseline age, BMI, disease duration, CRP, outcome scores and physical activity are summarized with available denominators and SMDs where applicable. Disease and medication coding and additional clinical variables require confirmation. No unavailable clinical data were imputed or inferred. | STEP 2, STEP 8.1, STEP 9.3; Table 2; additional clinical descriptors to be supplied by study authors. |
+| R2.22 (statistical contribution only): Distinguish effect estimates from clinical significance. | Original-unit effect estimates and pointwise 95% confidence intervals accompany the revised p-values. Nominal statistical significance is not interpreted as clinical importance. Established outcome-specific clinical thresholds and their applicability should be evaluated by the clinical authors. No post hoc clinical threshold was chosen from these data. | STEP 4.4, STEP 8.1, STEP 9.2; Tables 3 and 4, Results; clinical threshold interpretation by authors. |
+| R4: Present physical activity as absolute and relative frequencies. | In the revised statistical table, physical activity is expressed as n (%) among available baseline responses, with four missing IG values explicitly reported. IG: no 9/38 (23.7%), low 7/38 (18.4%), moderate 11/38 (28.9%), high 11/38 (28.9%). CG: no 4/29 (13.8%), low 7/29 (24.1%), moderate 12/29 (41.4%), high 6/29 (20.7%). | STEP 8.1 and STEP 9.3; Table 2. |
+| R4: Specify comparison methods and distribution checks. | The revised statistical methods specify descriptive summaries, exploratory Welch and Fisher tests, mixed model formulas, Satterthwaite degrees of freedom, Holm adjustment and conditional residual diagnostics. The BSA-Sport transformation sensitivity is reported. | STEP 2, STEP 6, STEP 9.1.2; Statistical Analysis and diagnostic supplement. |
+| R4: Supplement Figure 2 EMMs with individual data points. | Three revised panels show observed individual scores alongside trajectory-adjusted EMMs and pointwise 95% confidence intervals, using the corresponding analytic sample. Comparative panels are restricted to baseline, FU1 and FU2. | STEP 7 and STEP 9.4; Figure 2 and caption. |
+
+## STEP 11. Handover: items requiring clinical or source-data confirmation
+
+| Open issue | Statistical output / decision | Required action before submission |
+|---|---|---|
+| Recruitment and eligibility (R2.1) | 71 baseline participants recorded (42 IG, 29 CG); outcome-specific observed n vary. | Reconcile source recruitment and flow diagram; confirm who is eligible. Do not equate baseline record count with enrollment or ITT. |
+| PsA coding (R2.1, R2.19) | 15 participants coded PsA (10 IG, 5 CG); no automatic exclusion. | Confirm axial involvement and eligibility. |
+| Primary outcome and assessment time (R2.7) | All revised tests treated as exploratory pending protocol confirmation. | Verify registered protocol, prespecified endpoint(s) and time point; revise the analytical hierarchy if warranted. |
+| BASMI scoring (R2.13) | Ten participant-visit discrepancies between recorded total and candidate component mean, absolute differences 0.2-0.8. No scores overwritten. | Verify scoring version, source dates and discrepant records; use local review export only within authorized environment. |
+| Medication, radiographic status and other clinical descriptors (R2.18-19, R4) | Medication codes 0, 1, 3 and missing values tabulated; no new clinical variables manufactured. | Confirm categories, concomitant exposure, structural measures and availability of other descriptors. |
+| Reasons for missingness (R2.17) | Outcome availability and sensitivity analyses provided. | Confirm attendance, withdrawals and reasons for absent measurements. |
+| MCID (R2.22) | Original-unit estimates and pointwise CIs available. | Identify defensible clinical thresholds and contextualize estimates; no unverified threshold assumed. |
+| Legacy predictor/subgroup associations | Not re-estimated by the revised comparative model set. | Omit from the revised Results as proposed above, or independently verify and document if retained. |
+| Clinical interpretation, safety, intervention details and adherence | Not established by these statistical models. | Study authors to revise non-statistical portions of the manuscript and responses. |
+
+No new analyses were introduced in v06. Compared with v05, only p-value presentation and version-specific output filenames were changed. The appended manuscript and reviewer text uses v04 reference values and is not dynamically recalculated when the data change. If any clinical confirmation changes the dataset, revise the relevant text and tables after rerendering. No separate Word document is generated.
+
+
+**V07 update:** Figure 2 is exported as a combined A-C panel with a single shared group legend and no embedded caption. Statistical models, data processing, and numerical results remain unchanged from v06.
